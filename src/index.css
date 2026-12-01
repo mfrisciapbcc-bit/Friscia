@@ -1,0 +1,211 @@
+@import "tailwindcss";
+
+/*
+  Groundwork design tokens.
+  Idea: a construction document set. Blueprint cobalt carries the app chrome
+  and actions, condensed sign-style headings echo drawing title blocks, fine
+  rules separate data, and hi-vis yellow marks what's in your court.
+*/
+
+@theme {
+  --font-sans: "Barlow", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Barlow Semi Condensed", "Barlow", ui-sans-serif, system-ui, sans-serif;
+
+  --color-bg: light-dark(#f2f3f5, #0c0e11);
+  --color-surface: light-dark(#ffffff, #15181d);
+  --color-surface-2: light-dark(#f7f8fa, #1b1f25);
+  --color-line: light-dark(#e2e5ea, #272c34);
+  --color-line-strong: light-dark(#c9ced6, #3a414c);
+  --color-ink: light-dark(#13161b, #eceef2);
+  --color-ink-2: light-dark(#454c57, #b6bdc8);
+  --color-muted: light-dark(#6a7280, #8a929f);
+  --color-brand: light-dark(#1f45c8, #6f8cff);
+  --color-brand-strong: light-dark(#17359c, #93a9ff);
+  --color-brand-soft: light-dark(#e9eefc, #19224a);
+  --color-brand-fill: light-dark(#1f45c8, #3554d1);
+  --color-brand-fill-hover: light-dark(#17359c, #2a46b8);
+  --color-chrome: light-dark(#1f45c8, #121a3a);
+  --color-hivis: #f5c400;
+  --color-danger: light-dark(#b42318, #ff8a80);
+  --color-danger-soft: light-dark(#fdecea, #3a1517);
+  --color-ok: light-dark(#13703c, #7dd8a2);
+}
+
+:root {
+  color-scheme: light dark;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+* {
+  min-width: 0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.01em;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- status tones ---------- */
+.tone-gray { background: light-dark(#eceef2, #262b33); color: light-dark(#454c57, #c3c9d3); }
+.tone-blue { background: light-dark(#e6ecff, #1a2550); color: light-dark(#1f45c8, #a4b8ff); }
+.tone-amber { background: light-dark(#fff1cc, #3a2e0c); color: light-dark(#875400, #f4cb6a); }
+.tone-green { background: light-dark(#dff3e7, #112f20); color: light-dark(#13703c, #82d9a6); }
+.tone-red { background: light-dark(#fde7e5, #3d1517); color: light-dark(#b42318, #ff9d95); }
+.tone-violet { background: light-dark(#eee8ff, #2a2048); color: light-dark(#5a3bc4, #c2adff); }
+.tone-teal { background: light-dark(#ddf3f2, #0e3232); color: light-dark(#0a6868, #80d4d2); }
+
+.dot-gray { background: light-dark(#8a92a0, #7a828f); }
+.dot-blue { background: var(--color-brand); }
+.dot-amber { background: light-dark(#d89a00, #f4cb6a); }
+.dot-green { background: light-dark(#1f9d55, #82d9a6); }
+.dot-red { background: var(--color-danger); }
+.dot-violet { background: light-dark(#7c5ce0, #c2adff); }
+.dot-teal { background: light-dark(#0f8c8c, #80d4d2); }
+
+/* ---------- form controls ---------- */
+@layer components {
+  .input {
+    width: 100%;
+    min-height: 40px;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 6px;
+    background: var(--color-surface);
+    color: var(--color-ink);
+    padding: 8px 10px;
+    font-size: 15px;
+    line-height: 1.35;
+    transition: border-color 0.12s, box-shadow 0.12s;
+  }
+  .input:hover {
+    border-color: light-dark(#a9b0bb, #4c5460);
+  }
+  .input:focus {
+    outline: none;
+    border-color: var(--color-brand);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-brand) 22%, transparent);
+  }
+  .input[aria-invalid="true"] {
+    border-color: var(--color-danger);
+  }
+  textarea.input {
+    min-height: 96px;
+    resize: vertical;
+  }
+  select.input {
+    appearance: none;
+    padding-right: 30px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236a7280' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+  }
+  .input-sm {
+    min-height: 34px;
+    padding: 5px 8px;
+    font-size: 14px;
+  }
+  .label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-ink-2);
+    margin-bottom: 5px;
+  }
+  .focus-ring:focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+}
+
+/* ---------- data tables ---------- */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.data-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--color-muted);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--color-line-strong);
+  white-space: nowrap;
+  background: var(--color-surface-2);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.data-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-line);
+  vertical-align: top;
+}
+.data-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.data-table tbody tr.clickable {
+  cursor: pointer;
+}
+.data-table tbody tr.clickable:hover td {
+  background: color-mix(in oklab, var(--color-brand) 5%, var(--color-surface));
+}
+.data-table tfoot td {
+  border-top: 1px solid var(--color-line-strong);
+  font-weight: 600;
+  padding: 10px 12px;
+  background: var(--color-surface-2);
+}
+.data-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff;
+    color: #000;
+  }
+  .print-plain {
+    box-shadow: none !important;
+    border: 0 !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
