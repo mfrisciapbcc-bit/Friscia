@@ -121,6 +121,59 @@ function applyChange(d: AppData, c: remote.Change): AppData {
   }
 }
 
+const normName = (s: string | undefined) => (s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const normEmail = (s: string | undefined) => (s ?? '').trim().toLowerCase();
+
+/**
+ * Prepare an imported file so it merges with what the team already has:
+ * a company with the same name, or a person with the same email (or the
+ * same name at the same company), keeps the existing entry, and every
+ * reference in the file is pointed at it. Blank details on the existing
+ * entry are filled from the file, and project lists are combined.
+ */
+export function mergeIntoExisting(incoming: AppData, existing: AppData): AppData {
+  const idMap = new Map<string, string>();
+  const companies: Company[] = [];
+  for (const c of incoming.companies) {
+    const match = existing.companies.find((x) => x.id === c.id) ?? existing.companies.find((x) => normName(x.name) === normName(c.name));
+    if (match && match.id !== c.id) idMap.set(c.id, match.id);
+    companies.push(match ? ({ ...c, ...Object.fromEntries(Object.entries(match).filter(([, v]) => v !== '' && v != null)), id: match.id } as Company) : c);
+  }
+  const contacts: Contact[] = [];
+  for (const c of incoming.contacts) {
+    const companyId = idMap.get(c.companyId) ?? c.companyId;
+    const match =
+      existing.contacts.find((x) => x.id === c.id) ??
+      (normEmail(c.email) ? existing.contacts.find((x) => normEmail(x.email) === normEmail(c.email)) : undefined) ??
+      existing.contacts.find((x) => normName(x.name) === normName(c.name) && x.companyId === companyId);
+    if (match && match.id !== c.id) idMap.set(c.id, match.id);
+    contacts.push(
+      match
+        ? ({ ...c, ...Object.fromEntries(Object.entries(match).filter(([, v]) => v !== '' && v != null)), id: match.id, projectIds: [...new Set([...match.projectIds, ...c.projectIds])] } as Contact)
+        : { ...c, companyId },
+    );
+  }
+  // Two file entries can land on the same existing one: keep one row per id.
+  const byId = <T extends { id: string }>(list: T[], merge: (a: T, b: T) => T) => [...list.reduce((m, x) => m.set(x.id, m.has(x.id) ? merge(m.get(x.id)!, x) : x), new Map<string, T>()).values()];
+  const uniqCompanies = byId(companies, (a) => a);
+  const uniqContacts = byId(contacts, (a, b) => ({ ...a, projectIds: [...new Set([...a.projectIds, ...b.projectIds])] }));
+  if (!idMap.size) return { ...incoming, companies: uniqCompanies, contacts: uniqContacts };
+  // Point every reference in the file at the existing entries (exact id matches only).
+  const swap = (v: unknown): unknown => {
+    if (typeof v === 'string') return idMap.get(v) ?? v;
+    if (Array.isArray(v)) return v.map(swap);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, swap(x)]));
+    return v;
+  };
+  return {
+    ...incoming,
+    companies: uniqCompanies,
+    contacts: uniqContacts.map((c) => ({ ...c, companyId: idMap.get(c.companyId) ?? c.companyId })),
+    projects: incoming.projects.map((p) => swap(p) as Project),
+    records: Object.fromEntries(Object.entries(incoming.records).map(([k, list]) => [k, list.map((r) => ({ ...(swap(r) as ToolRecord), id: r.id, projectId: r.projectId }))])),
+  };
+}
+
 export function StoreProvider({ children, team }: { children: ReactNode; team?: TeamInfo }) {
   const [data, setData] = useState<AppData>(() => (TEAM_MODE ? emptyData() : loadData()));
   const [storageOk, setStorageOk] = useState(true);
@@ -216,7 +269,8 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     const mapRecord = (toolKey: string, id: ID, fn: (r: ToolRecord) => ToolRecord) =>
       mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).map((r) => (r.id === id ? fn(r) : r)) } }));
 
-    const importEverything = async (d: AppData) => {
+    const importEverything = async (incoming: AppData) => {
+      const d = mergeIntoExisting(incoming, data);
       await remote.upsertRows('companies', d.companies);
       await remote.upsertRows('contacts', d.contacts);
       await remote.upsertRows('projects', d.projects);

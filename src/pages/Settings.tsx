@@ -4,7 +4,7 @@ import { Download, LogOut, RotateCcw, Settings as SettingsIcon, Trash2, Upload, 
 import { companyById, contactById, useStore, validateImport } from '../lib/store';
 import { supabase, errorText } from '../lib/backend';
 import { downloadText } from '../lib/csv';
-import { todayISO, uid } from '../lib/format';
+import { plural, todayISO, uid } from '../lib/format';
 import { APP_NAME } from '../config';
 import { Button, ConfirmButton, PageHeader, Panel, Toast } from '../components/ui';
 import { Spinner } from '../components/Auth';
@@ -160,7 +160,7 @@ export function Settings() {
     setImportError('');
     try {
       const parsed = validateImport(JSON.parse(await f.text()));
-      await run('import', () => replaceAll(parsed), team ? `Imported ${parsed.projects.length} projects from ${f.name}` : `Restored ${parsed.projects.length} projects from ${f.name}`);
+      await run('import', () => replaceAll(parsed), team ? `Imported ${plural(parsed.projects.length, 'project')} from ${f.name}` : `Restored ${plural(parsed.projects.length, 'project')} from ${f.name}`);
     } catch (e) {
       setImportError(e instanceof Error ? e.message : 'Could not read that file.');
     } finally {
