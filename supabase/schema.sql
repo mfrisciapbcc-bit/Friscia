@@ -39,6 +39,77 @@ language sql stable security definer set search_path = public as $$
 $$;
 
 
+-- 1b. Invite link -----------------------------------------------------------
+-- An admin can turn on one invite link from the Team page. Anyone who opens
+-- it can create an account with any email and joins the team on the spot.
+-- The secret code inside the link is never readable from the table itself:
+-- only admins can fetch or change it, through the functions below. Turning
+-- the link off, or resetting it, stops the old link working immediately.
+
+create table if not exists public.team_invite (
+  id      text primary key default 'main' check (id = 'main'),
+  code    text check (code is null or length(code) >= 20),
+  set_at  timestamptz not null default now(),
+  set_by  text
+);
+alter table public.team_invite enable row level security;  -- no policies on purpose
+revoke all on public.team_invite from public, anon, authenticated;
+
+create or replace function public.get_invite() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then
+    raise exception 'Only admins can see the invite link' using errcode = '42501';
+  end if;
+  return (
+    select jsonb_build_object('code', i.code, 'set_at', i.set_at, 'set_by', i.set_by)
+      from public.team_invite i where i.id = 'main'
+  );
+end;
+$$;
+
+-- Pass a new code to turn the link on or reset it; pass null to turn it off.
+create or replace function public.set_invite(p_code text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then
+    raise exception 'Only admins can change the invite link' using errcode = '42501';
+  end if;
+  if p_code is not null and length(p_code) < 20 then
+    raise exception 'Invite code is too short';
+  end if;
+  insert into public.team_invite (id, code, set_at, set_by)
+  values ('main', p_code, now(), auth.jwt() ->> 'email')
+  on conflict (id) do update set code = excluded.code, set_at = excluded.set_at, set_by = excluded.set_by;
+end;
+$$;
+
+-- Called by a signed-in person who opened the invite link. Adds their email
+-- to the team when the code matches. Returns true when they are on the team.
+create or replace function public.join_team(p_code text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  v_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_code  text;
+begin
+  if v_email = '' then
+    return false;
+  end if;
+  if exists (select 1 from public.members m where m.email = v_email) then
+    return true;
+  end if;
+  select i.code into v_code from public.team_invite i where i.id = 'main';
+  if v_code is null or p_code is null or p_code <> v_code then
+    return false;
+  end if;
+  insert into public.members (email, role, added_by)
+  values (v_email, 'member', 'invite link')
+  on conflict (email) do nothing;
+  return true;
+end;
+$$;
+
+
 -- 2. App data ---------------------------------------------------------------
 -- Each row stores one app object (project, company, person, RFI,
 -- submittal, ...) as JSON, so new fields in the app need no migration.
@@ -168,6 +239,8 @@ revoke all on public.members from anon;
 
 revoke execute on function public.is_member(), public.is_admin() from public, anon;
 grant execute on function public.is_member(), public.is_admin() to authenticated;
+revoke execute on function public.get_invite(), public.set_invite(text), public.join_team(text) from public, anon;
+grant execute on function public.get_invite(), public.set_invite(text), public.join_team(text) to authenticated;
 revoke execute on function public.patch_record(text, jsonb), public.append_comment(text, jsonb, jsonb),
   public.create_record(text, text, text, text, int, jsonb) from public, anon;
 grant execute on function public.patch_record(text, jsonb), public.append_comment(text, jsonb, jsonb),

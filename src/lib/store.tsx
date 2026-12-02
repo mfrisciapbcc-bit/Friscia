@@ -48,6 +48,8 @@ export function validateImport(json: unknown): AppData {
 
 export interface TeamInfo {
   email: string;
+  /** The name the person gave when they created their account ('' for older accounts). */
+  name: string;
   isAdmin: boolean;
   signOut: () => void;
 }
@@ -262,6 +264,32 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   const ctx = useCallback((project?: Project): Ctx => ({ data: view, project, userId }), [view, userId]);
 
   const mutate = useCallback((fn: (d: AppData) => AppData) => setData((d) => fn(d)), []);
+
+  // First arrival: put the person in the directory so there is nothing left for them to set up.
+  // Runs once per sign-in, only when no directory entry already carries their email.
+  const autoLinked = useRef(false);
+  useEffect(() => {
+    if (!team || loading || userId || autoLinked.current) return;
+    const name = team.name.trim();
+    if (!name) return; // older account with no name on file: the "link yourself" bar covers it
+    const home = data.companies.find((c) => normName(c.name) === normName(data.settings.companyName)) ?? data.companies.find((c) => c.type === 'General Contractor');
+    if (!home) return; // nothing to file them under yet (empty database)
+    autoLinked.current = true;
+    const sameName = data.contacts.filter((c) => normName(c.name) === normName(name));
+    let contact: Contact;
+    if (sameName.length === 0) {
+      contact = { id: uid('ct'), companyId: home.id, name, title: '', email: team.email, phone: '', projectIds: [] };
+    } else if (sameName.length === 1 && !normEmail(sameName[0]!.email)) {
+      // Already listed (for example from job files) with no email on record: this is them.
+      contact = { ...sameName[0]!, email: team.email };
+    } else {
+      // Someone with this name is already tied to another email. Don't guess, and don't
+      // create a double: they confirm who they are from the "link yourself" bar.
+      return;
+    }
+    setData((d) => ({ ...d, contacts: upsertById(d.contacts, contact) }));
+    push(() => remote.upsertRows('contacts', [contact]));
+  }, [team, loading, userId, data.companies, data.contacts, data.settings.companyName, push]);
 
   const api = useMemo<StoreApi>(() => {
     const event = (text: string): Comment => ({ id: uid('c'), authorId: userId, date: new Date().toISOString(), text, kind: 'event' });

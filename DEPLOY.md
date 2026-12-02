@@ -57,7 +57,7 @@ If you add or change the environment variables after the first deploy, go to **D
 ## Part 3: First sign-in, about 3 minutes
 
 1. Open your new site and click **Create an account**. Use the same email you put in `schema.sql`.
-2. You'll see a yellow bar asking you to **link yourself**. Do that in **Settings**: it adds you to the directory so RFIs and submittals can be assigned to you.
+2. If you see a yellow bar asking you to **link yourself**, do that in **Settings**: it adds you to the directory so RFIs and submittals can be assigned to you. (Once your company is in the directory, new people are added automatically from the name they sign up with.)
 3. Choose how to start:
    - **Start fresh**: click **New project**.
    - **Practice first**: **Settings** → **Load demo projects**. Remove them later with **Remove demo projects**.
@@ -65,11 +65,22 @@ If you add or change the environment variables after the first deploy, go to **D
 
 ## Part 4: Adding your team
 
-1. Go to **Team**, enter their email, and click **Add to team**. Pick **Admin** only for people who should manage access.
-2. Send them the site address. They click **Create an account** and use that same email.
-3. They link themselves in **Settings** the same way you did, or you can add them in the directory with their email first, and the link happens automatically.
+**The easy way: one invite link.**
 
-To **remove someone**, click **Remove** next to their email on the Team page. They lose access right away. You can also delete their login in Supabase under **Authentication** → **Users**.
+1. Go to **Team** and click **Turn on invite link**, then **Copy link**.
+2. Send the link to your people (email, Teams, text).
+3. Each person opens it, types their name, any email they like and a password, and they're in. Nothing for you to approve. They're added to the company directory automatically, so work can be assigned to them.
+
+Treat the link like a key: **anyone who has it can get in and see every project.** Share it only with your own people. On the Team page you can see everyone who joined with it, and you can:
+
+- **Reset link**: the old link stops working at once; people who already joined stay in.
+- **Turn off**: nobody new can join until you turn it back on.
+
+**The careful way: add one email at a time.** On the Team page, use **Or add one person by email**. That person opens the site, clicks **Create an account**, and signs up with that same email. Use this for anyone you'd rather not send the link to, and to make someone an **Admin** (add their email again with Admin access). Admins can turn the invite link on and off and remove people.
+
+To **remove someone**, click **Remove** next to their email on the Team page. They lose access right away, and if an invite link is on, it resets automatically so they can't use the old one to come back. Copy the new link for anyone who still needs to join. You can also delete their login in Supabase under **Authentication** → **Users**.
+
+If you set up your database before invite links existed, run the latest `supabase/schema.sql` in the Supabase SQL Editor once more. It's safe to run again and keeps all your data.
 
 If someone **forgets their password**, go to Supabase → **Authentication** → **Users**, find them, open the **⋯** menu and delete the user. Then have them click **Create an account** again with the same email. Their RFIs, logs and comments stay, because the work isn't tied to the login itself. Signed-in users can change their own password in **Settings**.
 
@@ -86,5 +97,6 @@ Both free plans cover a small team:
 
 - **Backups**: Supabase's free plan doesn't include backups you can restore yourself. Download a copy now and then from **Settings** → **Export backup** (Pro includes daily backups).
 - **Who can see what**: everyone on the Team list sees every project. Per-project permissions and outside access for subs and architects are on the roadmap.
+- **Emails aren't verified**: with "Confirm email" off, the app takes people's word for the email they sign up with. That's fine inside a team that trusts each other, but it means the invite link is the only lock on the door. Keep it inside the company.
 - **Live updates**: when a teammate changes something, it shows up on your screen within a second or two, with no refresh needed.
 - **Running the team version on your own computer** (developers): copy `.env.example` to `.env.local`, fill in the two values, then run `npm run dev`.

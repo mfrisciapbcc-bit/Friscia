@@ -12,7 +12,11 @@ type Json = Record<string, unknown>;
 type Row = { id: string; data: Json; project_id?: string; tool?: string; [k: string]: unknown };
 interface Db {
   users: Record<string, string>;
+  /** Names given at sign-up (user_metadata.full_name). */
+  names?: Record<string, string>;
   members: { email: string; role: string; added_at: string; added_by: string | null }[];
+  /** The team invite link: mirrors public.team_invite and its three functions. */
+  invite?: { code: string | null; set_at: string; set_by: string | null } | null;
   tables: Record<string, Row[]>;
   files: Record<string, { type: string; text: string }>;
 }
@@ -158,6 +162,27 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> 
       emit('records', 'INSERT', row);
       return delay(ok(num));
     }
+    case 'get_invite':
+      if (!isAdmin()) return delay(rls('Only admins can see the invite link'));
+      return delay(ok(db.invite ?? null));
+    case 'set_invite': {
+      if (!isAdmin()) return delay(rls('Only admins can change the invite link'));
+      const code = (p.p_code as string | null) ?? null;
+      if (code !== null && code.length < 20) return delay({ data: null, error: { message: 'Invite code is too short' } });
+      db.invite = { code, set_at: new Date().toISOString(), set_by: sessionEmail() };
+      save(db);
+      return delay(ok(null));
+    }
+    case 'join_team': {
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      if (!me) return delay(ok(false));
+      if (db.members.some((m) => m.email === me)) return delay(ok(true));
+      const code = db.invite?.code ?? null;
+      if (!code || !p.p_code || p.p_code !== code) return delay(ok(false));
+      db.members.push({ email: me, role: 'member', added_at: new Date().toISOString(), added_by: 'invite link' });
+      save(db);
+      return delay(ok(true));
+    }
     default:
       return delay({ data: null, error: { message: `Could not find the function public.${name}`, code: 'PGRST202' } });
   }
@@ -166,7 +191,8 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> 
 type AuthCb = (event: string, session: unknown) => void;
 const authListeners = new Set<AuthCb>();
 function setSession(email: string | null, event: string) {
-  const session = email ? { access_token: 'fake', user: { email } } : null;
+  const fullName = email ? load().names?.[email] : undefined;
+  const session = email ? { access_token: 'fake', user: { email, user_metadata: fullName ? { full_name: fullName } : {} } } : null;
   if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   else sessionStorage.removeItem(SESSION_KEY);
   setTimeout(() => authListeners.forEach((cb) => cb(event, session)), 0);
@@ -186,10 +212,11 @@ export function createClient() {
         if (db.users[email.toLowerCase()] !== password) return { data: { session: null }, error: { message: 'Invalid login credentials' } };
         return { data: { session: setSession(email.toLowerCase(), 'SIGNED_IN') }, error: null };
       },
-      signUp: async ({ email, password }: { email: string; password: string }) => {
+      signUp: async ({ email, password, options }: { email: string; password: string; options?: { data?: { full_name?: string } } }) => {
         const db = load();
         if (db.users[email.toLowerCase()]) return { data: { session: null }, error: { message: 'User already registered' } };
         db.users[email.toLowerCase()] = password;
+        if (options?.data?.full_name) db.names = { ...(db.names ?? {}), [email.toLowerCase()]: options.data.full_name };
         save(db);
         return { data: { session: setSession(email.toLowerCase(), 'SIGNED_IN') }, error: null };
       },

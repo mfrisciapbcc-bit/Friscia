@@ -35,7 +35,7 @@ Every tool also has:
 
 ## Two ways to run it
 
-- **Team mode** (shared database, sign-in, live updates): connect it to a free Supabase project and host it on Netlify. **[DEPLOY.md](DEPLOY.md) walks through it step by step, in about 20 minutes and with no coding.** Admins add people on the Team page; only those emails can see anything.
+- **Team mode** (shared database, sign-in, live updates): connect it to a free Supabase project and host it on Netlify. **[DEPLOY.md](DEPLOY.md) walks through it step by step, in about 20 minutes and with no coding.** Admins bring people in from the Team page, either with one invite link anyone on the team can use to sign up with any email, or one email at a time. Nobody else can see anything.
 - **Single-user mode** (no setup): with no database configured, the app saves to the browser and opens with four demo projects. **Settings** lets you switch users to see the app the way an architect or sub would.
 
 ## Running it

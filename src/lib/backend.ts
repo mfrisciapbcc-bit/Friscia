@@ -180,3 +180,95 @@ export async function addMember(email: string, role: Member['role'], addedBy: st
 export async function removeMember(email: string) {
   check(await sb().from('members').delete().eq('email', email));
 }
+
+/* ---------- invite link ---------- */
+
+export interface Invite {
+  code: string | null;
+  set_at: string;
+  set_by: string | null;
+}
+
+/** `added_by` value the database writes when someone joins through the invite link. */
+export const JOINED_BY_INVITE = 'invite link';
+
+const INVITE_KEY = 'groundwork:invite';
+const INVITE_PARAM = 'join';
+const INVITE_CODE = /^[A-Za-z0-9]{20,64}$/;
+
+/**
+ * If the page was opened from an invite link (…/#join=CODE), remember the
+ * code for this browser and take it out of the address bar. The code rides
+ * in the part of the address after "#", which browsers never send to any
+ * server, so it stays out of hosting logs. (?join=CODE is accepted too.)
+ */
+export function captureInviteFromUrl(): boolean {
+  try {
+    const url = new URL(window.location.href);
+    const fromHash = new RegExp(`^#/?${INVITE_PARAM}=([^&]+)$`).exec(url.hash)?.[1];
+    const fromQuery = url.searchParams.get(INVITE_PARAM);
+    if (fromHash === undefined && fromQuery === null) return false;
+    let code = '';
+    try {
+      code = decodeURIComponent(fromHash ?? fromQuery ?? '').trim();
+    } catch {
+      // malformed link: treated as no code
+    }
+    if (fromHash !== undefined) url.hash = '';
+    url.searchParams.delete(INVITE_PARAM);
+    window.history.replaceState(window.history.state, '', url.toString());
+    if (!INVITE_CODE.test(code)) return false;
+    localStorage.setItem(INVITE_KEY, code);
+    return true;
+  } catch {
+    // Storage or history unavailable: the person can open the link again.
+    return false;
+  }
+}
+
+export function pendingInvite(): string {
+  try {
+    return localStorage.getItem(INVITE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function clearPendingInvite(): void {
+  try {
+    localStorage.removeItem(INVITE_KEY);
+  } catch {
+    // nothing to clear
+  }
+}
+
+export function inviteUrl(code: string): string {
+  return `${window.location.origin}${window.location.pathname}#${INVITE_PARAM}=${encodeURIComponent(code)}`;
+}
+
+/** A fresh, unguessable invite code (120 bits). */
+export function newInviteCode(): string {
+  const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+}
+
+/** Ask the database to add the signed-in person to the team. True when they are in. */
+export async function joinTeam(code: string): Promise<boolean> {
+  const { data, error } = await sb().rpc('join_team', { p_code: code });
+  if (error) throw error;
+  return data === true;
+}
+
+/** Admins only. Null when no invite link has ever been set up. */
+export async function getInvite(): Promise<Invite | null> {
+  const { data, error } = await sb().rpc('get_invite');
+  if (error) throw error;
+  return (data as Invite | null) ?? null;
+}
+
+/** Admins only. Pass a new code to turn the link on or reset it, or null to turn it off. */
+export async function setInvite(code: string | null) {
+  check(await sb().rpc('set_invite', { p_code: code }));
+}
