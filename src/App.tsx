@@ -10,6 +10,8 @@ import { ProjectSettings } from './pages/ProjectSettings';
 import { CompanyDirectory, ProjectDirectory } from './pages/Directory';
 import { Settings } from './pages/Settings';
 import { NotFound } from './pages/NotFound';
+import { Team } from './pages/Team';
+import { AuthGate } from './components/Auth';
 
 /** Re-mount forms when the target record changes so their state resets. */
 function FormRoute({ mode }: { mode: 'new' | 'edit' }) {
@@ -29,6 +31,7 @@ function AppRoutes() {
         <Route index element={<Portfolio />} />
         <Route path="directory" element={<CompanyDirectory />} />
         <Route path="settings" element={<Settings />} />
+        <Route path="team" element={<Team />} />
         <Route path="projects/new" element={<ProjectSettingsRoute mode="new" />} />
         <Route path="p/:projectId">
           <Route index element={<ProjectHome />} />
@@ -51,10 +54,14 @@ const Router = import.meta.env.MODE === 'preview' ? MemoryRouter : HashRouter;
 
 export default function App() {
   return (
-    <StoreProvider>
-      <Router>
-        <AppRoutes />
-      </Router>
-    </StoreProvider>
+    <AuthGate>
+      {(team) => (
+        <StoreProvider team={team}>
+          <Router>
+            <AppRoutes />
+          </Router>
+        </StoreProvider>
+      )}
+    </AuthGate>
   );
 }

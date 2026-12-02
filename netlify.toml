@@ -1,0 +1,17 @@
+# Netlify hosting. Netlify reads this file automatically when you import the repo.
+# Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Netlify's environment
+# variables to turn on team mode (see DEPLOY.md).
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"

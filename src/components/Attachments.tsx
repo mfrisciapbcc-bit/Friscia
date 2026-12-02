@@ -3,6 +3,7 @@ import { FileText, Image as ImageIcon, Paperclip, Trash2, Upload } from 'lucide-
 import type { AttachmentRef } from '../lib/types';
 import { deleteFile, getFile, putFile } from '../lib/attachments';
 import { fmtBytes, fmtDate } from '../lib/format';
+import { TEAM_MODE } from '../lib/backend';
 import { Panel, cx } from './ui';
 
 function Thumb({ att }: { att: AttachmentRef }) {
@@ -55,7 +56,7 @@ export function Attachments({ items, onChange }: { items: AttachmentRef[]; onCha
       }
       onChange([...items, ...added]);
     } catch {
-      setError('Files could not be stored in this browser.');
+      setError(TEAM_MODE ? 'Upload failed. Check your connection and try again.' : 'Files could not be stored in this browser.');
     } finally {
       setBusy(false);
       if (input.current) input.current.value = '';
@@ -65,7 +66,7 @@ export function Attachments({ items, onChange }: { items: AttachmentRef[]; onCha
   const open = async (att: AttachmentRef) => {
     const blob = await getFile(att.id).catch(() => undefined);
     if (!blob) {
-      setError(`${att.name} is not available in this browser.`);
+      setError(TEAM_MODE ? `${att.name} couldn't be opened. It may have been removed.` : `${att.name} is not available in this browser.`);
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -137,7 +138,7 @@ export function Attachments({ items, onChange }: { items: AttachmentRef[]; onCha
       >
         {busy ? <Paperclip size={20} className="animate-pulse text-brand" /> : <Upload size={20} className="text-brand" />}
         <span className="font-semibold">{busy ? 'Saving…' : 'Drop files or click to attach'}</span>
-        <span className="text-[12.5px] text-muted">Drawings, photos, PDFs, sketches. Stored in this browser.</span>
+        <span className="text-[12.5px] text-muted">Drawings, photos, PDFs, sketches.{TEAM_MODE ? ' Shared with your team.' : ' Stored in this browser.'}</span>
         <input ref={input} type="file" multiple className="sr-only" onChange={(e) => void add(e.target.files)} />
       </label>
       {error && <p className="mt-2 text-[13px] font-semibold text-danger">{error}</p>}

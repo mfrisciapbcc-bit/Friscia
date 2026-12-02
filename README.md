@@ -33,7 +33,10 @@ Every tool also has:
 - File attachments (drag and drop)
 - Print view
 
-Switch users in **Settings** to see the app the way an architect or sub would. Their ball-in-court items change.
+## Two ways to run it
+
+- **Team mode** (shared database, sign-in, live updates): connect it to a free Supabase project and host it on Netlify. **[DEPLOY.md](DEPLOY.md) walks through it step by step, in about 20 minutes and with no coding.** Admins add people on the Team page; only those emails can see anything.
+- **Single-user mode** (no setup): with no database configured, the app saves to the browser and opens with four demo projects. **Settings** lets you switch users to see the app the way an architect or sub would.
 
 ## Running it
 
@@ -47,25 +50,26 @@ npm install
 npm run dev
 ```
 
-Open the URL Vite prints (usually http://localhost:5173). The app opens with four demo projects. Every demo date is relative to today, so the overdue items and the schedule always look current. **Settings → Clear all data** starts you with a blank slate.
+Open the URL Vite prints (usually http://localhost:5173). Without a `.env.local` file it runs in single-user mode with four demo projects. Every demo date is relative to today, so the overdue items and the schedule always look current. To run team mode locally, copy `.env.example` to `.env.local` and fill in your Supabase values.
 
 ```bash
 npm run build
 ```
 
-`npm run build` writes a static site to `dist/` that can be hosted anywhere (Netlify, Vercel, S3, GitHub Pages). `npm run build:preview` produces a variant that runs inside a sandboxed preview frame.
+`npm run build` writes a static site to `dist/` that can be hosted anywhere; `netlify.toml` is already set up. `npm run build:preview` produces a variant that runs inside a sandboxed preview frame. `npm run build:teamtest` builds team mode against an in-browser fake of Supabase (`tests/fake-supabase.ts`) for automated tests.
 
 ## How it's built
 
-- React 18, TypeScript, Vite, Tailwind CSS 4, React Router 7
+- React 18, TypeScript, Vite, Tailwind CSS 4, React Router 7, Supabase (Postgres, auth, storage, realtime)
 - **Tools are defined as data.** `src/lib/tools.ts` describes each tool's fields, statuses, ball-in-court rule, due-date field and list columns. The list, form and detail pages are generic, so a new tool (for example Inspections or Transmittals) is mostly one new definition.
-- **Storage is local for now.** Data is saved in the browser (`localStorage`), and attachments are saved in IndexedDB. Use **Settings → Export backup** to save a JSON copy or move data to another machine. All reads and writes go through `src/lib/store.tsx`, and that is the one layer to swap when a server is added.
+- **One store, two backends.** Every read and write goes through `src/lib/store.tsx`. In team mode it updates the screen immediately and then saves through `src/lib/backend.ts`. Live changes from teammates stream back in. Comments and edits are merged on the server, so two people working on the same RFI don't overwrite each other. Item numbers are assigned by the database, so they never collide. In single-user mode the store saves to `localStorage`, and attachments go to IndexedDB.
+- **Database rules** live in `supabase/schema.sql`. Each table stores app objects as JSON, so new fields need no migration. Row-level security limits every table and the attachment bucket to emails on the team list.
 
 ## Roadmap
 
 Phase 2 makes it multi-user, which a real team needs:
 
-1. **Backend and logins**: Postgres (for example Supabase) with user accounts and per-project permissions, replacing the browser store
+1. **Per-project permissions and outside users**: give subs and architects access to just their RFIs and submittals
 2. **Email notifications**: when the ball moves into someone's court, and daily digests of overdue items
 3. **PDF output**: RFI and submittal transmittals, meeting minutes, daily reports and change order packages on your letterhead
 4. **Drawings viewer**: sheet PDFs with markups and RFI pins

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router';
-import { Building2, ContactRound, FolderKanban, LayoutDashboard, Menu, Settings as SettingsIcon, SlidersHorizontal, X } from 'lucide-react';
+import { Building2, ContactRound, FolderKanban, LayoutDashboard, LoaderCircle, Menu, RefreshCw, Settings as SettingsIcon, SlidersHorizontal, UsersRound, X } from 'lucide-react';
 import { APP_NAME } from '../config';
+import { TEAM_MODE } from '../lib/backend';
 import { contactById, projectRecords, useStore } from '../lib/store';
 import { TOOL_GROUPS, TOOLS, isActive, isOverdue } from '../lib/tools';
 import { Avatar, cx } from './ui';
@@ -89,6 +90,7 @@ function Sidebar({ projectId }: { projectId?: string }) {
         <div className="flex flex-col gap-0.5">
           <NavItem to="/" end icon={<FolderKanban size={18} />} label="Projects" />
           <NavItem to="/directory" icon={<Building2 size={18} />} label="Company directory" />
+          {TEAM_MODE && <NavItem to="/team" icon={<UsersRound size={18} />} label="Team" />}
           <NavItem to="/settings" icon={<SettingsIcon size={18} />} label="Settings" />
         </div>
       )}
@@ -97,7 +99,7 @@ function Sidebar({ projectId }: { projectId?: string }) {
 }
 
 export function Layout() {
-  const { data, userId, storageOk } = useStore();
+  const { data, userId, storageOk, team, loading, syncError, dismissSyncError, refresh } = useStore();
   const match = useMatch('/p/:projectId/*');
   const projectId = match?.params.projectId;
   const navigate = useNavigate();
@@ -144,10 +146,10 @@ export function Layout() {
           </select>
           <div className="flex-1" />
           <Link to="/settings" className="focus-ring flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-white/10" title="Settings – switch user">
-            {me && <Avatar name={me.name} size={30} hivis />}
+            <Avatar name={me?.name ?? team?.email ?? '?'} size={30} hivis />
             <span className="hidden text-left leading-tight md:block">
-              <span className="block text-[14px] font-semibold">{me?.name ?? 'Choose user'}</span>
-              <span className="block text-[12px] text-white/75">{me?.title ?? ''}</span>
+              <span className="block text-[14px] font-semibold">{me?.name ?? (team ? team.email : 'Choose user')}</span>
+              <span className="block text-[12px] text-white/75">{me?.title ?? (team ? 'Settings' : '')}</span>
             </span>
           </Link>
         </div>
@@ -156,6 +158,25 @@ export function Layout() {
       {!storageOk && (
         <div className="no-print border-b border-line bg-danger-soft px-4 py-2 text-[13.5px] text-danger">
           Changes can't be saved in this browser (storage is blocked or full). Export a backup from Settings to keep your work.
+        </div>
+      )}
+
+      {syncError && (
+        <div className="no-print flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-danger-soft px-4 py-2 text-[13.5px] text-danger" role="alert">
+          <span className="min-w-0 flex-1 font-semibold">{syncError}</span>
+          <button type="button" className="focus-ring inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold hover:underline" onClick={() => { dismissSyncError(); void refresh(); }}>
+            <RefreshCw size={14} /> Reload
+          </button>
+          <button type="button" className="focus-ring rounded px-2 py-0.5 hover:underline" onClick={dismissSyncError}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {team && !loading && !me && (
+        <div className="no-print border-b border-line bg-[color-mix(in_oklab,var(--color-hivis)_22%,var(--color-surface))] px-4 py-2 text-[13.5px] text-ink">
+          You're signed in as <span className="font-semibold">{team.email}</span>, but nobody in the directory has that email yet, so nothing is in your court.{' '}
+          <Link to="/settings" className="font-semibold text-brand underline">Link yourself</Link>
         </div>
       )}
 
@@ -193,7 +214,13 @@ export function Layout() {
 
         <main className="min-w-0 flex-1 px-[max(16px,env(safe-area-inset-left))] pt-6 pb-16 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-[1360px]">
-            <Outlet />
+            {loading ? (
+              <div className="flex items-center gap-2 py-16 text-muted" role="status">
+                <LoaderCircle size={18} className="animate-spin" /> Loading your projects…
+              </div>
+            ) : (
+              <Outlet />
+            )}
           </div>
         </main>
       </div>

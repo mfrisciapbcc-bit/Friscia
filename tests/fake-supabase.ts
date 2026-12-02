@@ -1,0 +1,247 @@
+/**
+ * In-browser stand-in for @supabase/supabase-js, used only by the
+ * `teamtest` build (see vite.config.ts) to exercise team mode end to end
+ * without a real Supabase project. It mirrors the rules in
+ * supabase/schema.sql: members-only access, admin-only team changes,
+ * server-assigned record numbers, and live change events.
+ *
+ * State lives in localStorage so several tabs share one "database";
+ * each tab keeps its own sign-in in sessionStorage.
+ */
+type Json = Record<string, unknown>;
+type Row = { id: string; data: Json; project_id?: string; tool?: string; [k: string]: unknown };
+interface Db {
+  users: Record<string, string>;
+  members: { email: string; role: string; added_at: string; added_by: string | null }[];
+  tables: Record<string, Row[]>;
+  files: Record<string, { type: string; text: string }>;
+}
+
+const DB_KEY = 'fake-supabase-db';
+const SESSION_KEY = 'fake-supabase-session';
+const ENTITY = ['projects', 'companies', 'contacts', 'records', 'app_settings'];
+
+function seedDb(): Db {
+  return {
+    users: { 'admin@example.com': 'password123', 'outsider@example.com': 'password123' },
+    members: [{ email: 'admin@example.com', role: 'admin', added_at: new Date().toISOString(), added_by: 'setup' }],
+    tables: { projects: [], companies: [], contacts: [], records: [], app_settings: [] },
+    files: {},
+  };
+}
+function load(): Db {
+  try {
+    const raw = localStorage.getItem(DB_KEY);
+    if (raw) return JSON.parse(raw) as Db;
+  } catch {
+    /* fresh */
+  }
+  const d = seedDb();
+  save(d);
+  return d;
+}
+function save(d: Db) {
+  localStorage.setItem(DB_KEY, JSON.stringify(d));
+}
+
+type Listener = (p: { table: string; eventType: 'INSERT' | 'UPDATE' | 'DELETE'; new: Row | Json; old: Json }) => void;
+const listeners = new Set<Listener>();
+function emit(table: string, eventType: 'INSERT' | 'UPDATE' | 'DELETE', row: Row | null, oldId?: string, local = true) {
+  const payload = { table, eventType, new: row ?? {}, old: oldId ? { id: oldId } : {} };
+  setTimeout(() => listeners.forEach((l) => l(payload)), 30);
+  if (local) localStorage.setItem('fake-supabase-event', JSON.stringify({ ...payload, nonce: Math.random() }));
+}
+window.addEventListener('storage', (e) => {
+  if (e.key !== 'fake-supabase-event' || !e.newValue) return;
+  const p = JSON.parse(e.newValue);
+  listeners.forEach((l) => l(p));
+});
+
+function sessionEmail(): string | null {
+  const s = sessionStorage.getItem(SESSION_KEY);
+  return s ? (JSON.parse(s) as { user: { email: string } }).user.email : null;
+}
+const isMember = () => !!sessionEmail() && load().members.some((m) => m.email === sessionEmail()!.toLowerCase());
+const isAdmin = () => !!sessionEmail() && load().members.some((m) => m.email === sessionEmail()!.toLowerCase() && m.role === 'admin');
+const rls = (msg = 'new row violates row-level security policy') => ({ data: null, error: { message: msg, code: '42501' } });
+const ok = <T>(data: T) => ({ data, error: null });
+const delay = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 15));
+
+class Query {
+  private filters: ((r: Row) => boolean)[] = [];
+  private op: 'select' | 'upsert' | 'delete' = 'select';
+  private rows: Row[] = [];
+  private rangeFrom = 0;
+  private rangeTo = Infinity;
+  constructor(private table: string) {}
+  select() { return this; }
+  order() { return this; }
+  range(a: number, b: number) { this.rangeFrom = a; this.rangeTo = b; return this; }
+  upsert(rows: Row | Row[]) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; return this; }
+  delete() { this.op = 'delete'; return this; }
+  in(col: string, vals: string[]) { this.filters.push((r) => vals.includes(String(r[col]))); return this; }
+  eq(col: string, val: string) { this.filters.push((r) => String(r[col]) === val); return this; }
+  then<T>(res: (v: { data: unknown; error: unknown }) => T, rej?: (e: unknown) => T) {
+    return delay(this.run()).then(res, rej);
+  }
+  private run(): { data: unknown; error: unknown } {
+    const db = load();
+    if (this.table === 'members') {
+      const list = db.members as unknown as Row[];
+      if (this.op === 'select') return ok(isMember() ? list : []);
+      if (!isAdmin()) return this.op === 'delete' ? ok([]) : rls();
+      if (this.op === 'upsert') {
+        for (const r of this.rows) {
+          const m = { email: String(r.email), role: String(r.role ?? 'member'), added_at: new Date().toISOString(), added_by: (r.added_by as string) ?? null };
+          db.members = [...db.members.filter((x) => x.email !== m.email), m];
+        }
+      } else db.members = db.members.filter((m) => !this.filters.every((f) => f(m as unknown as Row)));
+      save(db);
+      return ok(null);
+    }
+    if (!ENTITY.includes(this.table)) return { data: null, error: { message: `relation "${this.table}" does not exist` } };
+    const list = db.tables[this.table]!;
+    if (this.op === 'select') return ok(isMember() ? list.slice(this.rangeFrom, this.rangeTo + 1) : []);
+    if (!isMember()) return this.op === 'delete' ? ok([]) : rls();
+    if (this.op === 'upsert') {
+      for (const r of this.rows) {
+        const exists = list.some((x) => x.id === r.id);
+        const row = { ...r, updated_at: new Date().toISOString(), updated_by: sessionEmail() };
+        db.tables[this.table] = exists ? db.tables[this.table]!.map((x) => (x.id === r.id ? row : x)) : [...db.tables[this.table]!, row];
+        emit(this.table, exists ? 'UPDATE' : 'INSERT', row);
+      }
+    } else {
+      const gone = list.filter((r) => this.filters.every((f) => f(r)));
+      db.tables[this.table] = list.filter((r) => !gone.includes(r));
+      gone.forEach((r) => emit(this.table, 'DELETE', null, r.id));
+      if (this.table === 'projects') {
+        const dead = db.tables.records!.filter((r) => gone.some((p) => p.id === r.project_id));
+        db.tables.records = db.tables.records!.filter((r) => !dead.includes(r));
+        dead.forEach((r) => emit('records', 'DELETE', null, r.id));
+      }
+    }
+    save(db);
+    return ok(null);
+  }
+}
+
+function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> {
+  const db = load();
+  const records = db.tables.records!;
+  const update = (id: string, fn: (d: Json) => Json) => {
+    if (!isMember()) return ok(null);
+    const r = records.find((x) => x.id === id);
+    if (!r) return ok(null);
+    r.data = fn(r.data);
+    save(db);
+    emit('records', 'UPDATE', r);
+    return ok(null);
+  };
+  switch (name) {
+    case 'is_member':
+      return delay(ok(isMember()));
+    case 'is_admin':
+      return delay(ok(isAdmin()));
+    case 'patch_record':
+      return delay(update(String(p.p_id), (d) => ({ ...d, ...(p.p_patch as Json) })));
+    case 'append_comment':
+      return delay(update(String(p.p_id), (d) => ({ ...d, ...(p.p_patch as Json), comments: [...((d.comments as unknown[]) ?? []), p.p_comment] })));
+    case 'create_record': {
+      if (!isMember()) return delay(rls());
+      const same = records.filter((r) => r.project_id === p.p_project_id && r.tool === p.p_tool);
+      const n = Math.max(0, ...same.map((r) => Number(/(\d+)\s*$/.exec(String(r.data.number))?.[1] ?? 0))) + 1;
+      const pad = Number(p.p_pad);
+      const num = String(p.p_prefix) + (String(n).length >= pad ? String(n) : String(n).padStart(pad, '0'));
+      const row: Row = { id: String(p.p_id), project_id: String(p.p_project_id), tool: String(p.p_tool), data: { ...(p.p_data as Json), number: num } };
+      records.push(row);
+      save(db);
+      emit('records', 'INSERT', row);
+      return delay(ok(num));
+    }
+    default:
+      return delay({ data: null, error: { message: `Could not find the function public.${name}`, code: 'PGRST202' } });
+  }
+}
+
+type AuthCb = (event: string, session: unknown) => void;
+const authListeners = new Set<AuthCb>();
+function setSession(email: string | null, event: string) {
+  const session = email ? { access_token: 'fake', user: { email } } : null;
+  if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  else sessionStorage.removeItem(SESSION_KEY);
+  setTimeout(() => authListeners.forEach((cb) => cb(event, session)), 0);
+  return session;
+}
+
+export function createClient() {
+  return {
+    auth: {
+      getSession: async () => ok({ session: sessionStorage.getItem(SESSION_KEY) ? JSON.parse(sessionStorage.getItem(SESSION_KEY)!) : null }),
+      onAuthStateChange: (cb: AuthCb) => {
+        authListeners.add(cb);
+        return { data: { subscription: { unsubscribe: () => authListeners.delete(cb) } } };
+      },
+      signInWithPassword: async ({ email, password }: { email: string; password: string }) => {
+        const db = load();
+        if (db.users[email.toLowerCase()] !== password) return { data: { session: null }, error: { message: 'Invalid login credentials' } };
+        return { data: { session: setSession(email.toLowerCase(), 'SIGNED_IN') }, error: null };
+      },
+      signUp: async ({ email, password }: { email: string; password: string }) => {
+        const db = load();
+        if (db.users[email.toLowerCase()]) return { data: { session: null }, error: { message: 'User already registered' } };
+        db.users[email.toLowerCase()] = password;
+        save(db);
+        return { data: { session: setSession(email.toLowerCase(), 'SIGNED_IN') }, error: null };
+      },
+      signOut: async () => {
+        setSession(null, 'SIGNED_OUT');
+        return { error: null };
+      },
+      updateUser: async ({ password }: { password: string }) => {
+        const db = load();
+        db.users[sessionEmail()!] = password;
+        save(db);
+        return { data: {}, error: null };
+      },
+    },
+    from: (table: string) => new Query(table),
+    rpc,
+    channel: () => {
+      let fn: Listener | null = null;
+      const ch = {
+        on: (_t: string, _f: unknown, cb: Listener) => {
+          fn = cb;
+          return ch;
+        },
+        subscribe: () => {
+          if (fn) listeners.add(fn);
+          return ch;
+        },
+        unsubscribe: () => fn && listeners.delete(fn),
+      };
+      return ch;
+    },
+    removeChannel: (ch: { unsubscribe: () => void }) => ch.unsubscribe(),
+    storage: {
+      from: () => ({
+        upload: async (path: string, file: File) => {
+          if (!isMember()) return rls();
+          const db = load();
+          db.files[path] = { type: file.type, text: await file.text() };
+          save(db);
+          return ok({ path });
+        },
+        download: async (path: string) => {
+          const f = isMember() ? load().files[path] : undefined;
+          return f ? ok(new Blob([f.text], { type: f.type })) : { data: null, error: { message: 'Object not found' } };
+        },
+        remove: async (paths: string[]) => {
+          const db = load();
+          paths.forEach((p) => delete db.files[p]);
+          save(db);
+          return ok(null);
+        },
+      }),
+    },
+  };
+}

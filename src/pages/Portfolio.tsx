@@ -140,7 +140,16 @@ export function Portfolio() {
               ))}
             </ul>
           ) : (
-            <EmptyState icon={<FolderKanban size={22} />} title={data.projects.length ? 'No projects in this stage' : 'No projects yet'} action={<Button variant="primary" to="/projects/new">Create a project</Button>} />
+            <EmptyState
+              icon={<FolderKanban size={22} />}
+              title={data.projects.length ? 'No projects in this stage' : 'No projects yet'}
+              action={
+                <span className="flex flex-wrap justify-center gap-2">
+                  <Button variant="primary" to="/projects/new">Create a project</Button>
+                  {!data.projects.length && <Button to="/settings">Load demo projects or import a backup</Button>}
+                </span>
+              }
+            />
           )}
         </Panel>
 

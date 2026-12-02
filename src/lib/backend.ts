@@ -1,0 +1,182 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { AppData, Comment, Company, Contact, Project, ToolRecord } from './types';
+import type { ToolDef } from './tools';
+
+/**
+ * Team mode: when the site is built with VITE_SUPABASE_URL and
+ * VITE_SUPABASE_ANON_KEY, data lives in a shared Supabase database and
+ * people sign in. Without them the app runs in single-user browser mode.
+ */
+const url = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim();
+const key = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim();
+
+export const supabase: SupabaseClient | null = url && key ? createClient(url, key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } }) : null;
+export const TEAM_MODE = supabase !== null;
+
+export type EntityTable = 'projects' | 'companies' | 'contacts' | 'records' | 'app_settings';
+
+interface Row<T = unknown> {
+  id: string;
+  data: T;
+  project_id?: string;
+  tool?: string;
+}
+
+export interface Member {
+  email: string;
+  role: 'admin' | 'member';
+  added_at: string;
+  added_by: string | null;
+}
+
+function sb(): SupabaseClient {
+  if (!supabase) throw new Error('Team mode is not configured');
+  return supabase;
+}
+
+export function errorText(e: unknown): string {
+  if (e && typeof e === 'object' && 'message' in e) return String((e as { message: unknown }).message);
+  return String(e);
+}
+
+function check<T extends { error: unknown }>(res: T): T {
+  if (res.error) throw res.error;
+  return res;
+}
+
+const PAGE = 1000;
+
+async function selectAll<T>(table: EntityTable): Promise<Row<T>[]> {
+  const out: Row<T>[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await sb()
+      .from(table)
+      .select(table === 'records' ? 'id, project_id, tool, data' : 'id, data')
+      .order('id')
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    const rows = (data ?? []) as unknown as Row<T>[];
+    out.push(...rows);
+    if (rows.length < PAGE) break;
+  }
+  return out;
+}
+
+export function recordFromRow(row: Row<ToolRecord>): ToolRecord {
+  return { ...row.data, id: row.id, projectId: row.project_id ?? row.data.projectId, comments: row.data.comments ?? [], attachments: row.data.attachments ?? [] };
+}
+
+export function contactFromRow(row: Row<Contact>): Contact {
+  return { ...row.data, id: row.id, projectIds: row.data.projectIds ?? [] };
+}
+
+/** Load everything the team can see. */
+export async function fetchAll(): Promise<AppData> {
+  const [projects, companies, contacts, records, settings] = await Promise.all([
+    selectAll<Project>('projects'),
+    selectAll<Company>('companies'),
+    selectAll<Contact>('contacts'),
+    selectAll<ToolRecord>('records'),
+    selectAll<{ companyName?: string }>('app_settings'),
+  ]);
+  const byTool: Record<string, ToolRecord[]> = {};
+  for (const r of records) (byTool[r.tool ?? ''] ??= []).push(recordFromRow(r));
+  return {
+    version: 1,
+    settings: { currentUserId: '', companyName: settings.find((s) => s.id === 'main')?.data.companyName ?? '' },
+    projects: projects.map((r) => ({ ...r.data, id: r.id })),
+    companies: companies.map((r) => ({ ...r.data, id: r.id })),
+    contacts: contacts.map(contactFromRow),
+    records: byTool,
+  };
+}
+
+/* ---------- writes ---------- */
+
+export async function upsertRows(table: Exclude<EntityTable, 'records'>, items: { id: string }[]) {
+  for (let i = 0; i < items.length; i += 500) {
+    check(await sb().from(table).upsert(items.slice(i, i + 500).map((d) => ({ id: d.id, data: d }))));
+  }
+}
+
+export async function upsertRecords(items: { tool: string; r: ToolRecord }[]) {
+  for (let i = 0; i < items.length; i += 500) {
+    check(await sb().from('records').upsert(items.slice(i, i + 500).map(({ tool, r }) => ({ id: r.id, project_id: r.projectId, tool, data: r }))));
+  }
+}
+
+export async function deleteRows(table: EntityTable, ids: string[]) {
+  if (!ids.length) return;
+  for (let i = 0; i < ids.length; i += 200) check(await sb().from(table).delete().in('id', ids.slice(i, i + 200)));
+}
+
+/** Insert a record and let the server assign its number. Returns the number. */
+export async function createRecord(tool: ToolDef, r: ToolRecord): Promise<string> {
+  const { data, error } = await sb().rpc('create_record', {
+    p_id: r.id,
+    p_project_id: r.projectId,
+    p_tool: tool.key,
+    p_prefix: tool.numberPrefix,
+    p_pad: tool.numberPad,
+    p_data: r,
+  });
+  if (error) throw error;
+  return String(data);
+}
+
+export async function patchRecord(id: string, patch: Record<string, unknown>) {
+  check(await sb().rpc('patch_record', { p_id: id, p_patch: patch }));
+}
+
+export async function appendComment(id: string, comment: Comment, patch: Record<string, unknown> = {}) {
+  check(await sb().rpc('append_comment', { p_id: id, p_comment: comment, p_patch: patch }));
+}
+
+export async function saveCompanyName(companyName: string) {
+  check(await sb().from('app_settings').upsert({ id: 'main', data: { companyName } }));
+}
+
+/* ---------- live updates ---------- */
+
+export interface Change {
+  table: EntityTable;
+  type: 'INSERT' | 'UPDATE' | 'DELETE';
+  row?: Row;
+  oldId?: string;
+}
+
+/** Subscribe to changes made by anyone on the team. Returns an unsubscribe function. */
+export function subscribe(onChange: (c: Change) => void): () => void {
+  const channel = sb()
+    .channel('groundwork-db')
+    .on('postgres_changes', { event: '*', schema: 'public' }, (payload) => {
+      const table = payload.table as EntityTable;
+      if (!['projects', 'companies', 'contacts', 'records', 'app_settings'].includes(table)) return;
+      const oldRow = payload.old as Partial<Row> | undefined;
+      onChange({ table, type: payload.eventType, row: payload.eventType === 'DELETE' ? undefined : (payload.new as Row), oldId: oldRow?.id });
+    })
+    .subscribe();
+  return () => void sb().removeChannel(channel);
+}
+
+/* ---------- team ---------- */
+
+export async function checkMembership(): Promise<{ member: boolean; admin: boolean }> {
+  const [m, a] = await Promise.all([sb().rpc('is_member'), sb().rpc('is_admin')]);
+  if (m.error) throw m.error;
+  return { member: m.data === true, admin: a.data === true };
+}
+
+export async function listMembers(): Promise<Member[]> {
+  const { data, error } = await sb().from('members').select('email, role, added_at, added_by').order('email');
+  if (error) throw error;
+  return (data ?? []) as Member[];
+}
+
+export async function addMember(email: string, role: Member['role'], addedBy: string) {
+  check(await sb().from('members').upsert({ email: email.trim().toLowerCase(), role, added_by: addedBy }));
+}
+
+export async function removeMember(email: string) {
+  check(await sb().from('members').delete().eq('email', email));
+}

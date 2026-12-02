@@ -4,6 +4,8 @@ import { buildSeedData } from './seed';
 import { getTool, nounLower, type Ctx } from './tools';
 import { todayISO, uid } from './format';
 import { deleteFile } from './attachments';
+import * as remote from './backend';
+import { TEAM_MODE } from './backend';
 
 const STORAGE_KEY = 'groundwork:data:v1';
 export const DATA_VERSION = 1;
@@ -19,6 +21,10 @@ function loadData(): AppData {
     // storage unavailable or corrupt: fall through to demo data
   }
   return buildSeedData();
+}
+
+function emptyData(): AppData {
+  return { version: DATA_VERSION, settings: { currentUserId: '', companyName: '' }, projects: [], companies: [], contacts: [], records: {} };
 }
 
 function normalize(d: AppData): AppData {
@@ -40,6 +46,12 @@ export function validateImport(json: unknown): AppData {
   return normalize({ ...d, version: DATA_VERSION });
 }
 
+export interface TeamInfo {
+  email: string;
+  isAdmin: boolean;
+  signOut: () => void;
+}
+
 export interface StoreApi {
   data: AppData;
   userId: ID;
@@ -56,10 +68,18 @@ export interface StoreApi {
   deleteRecord: (toolKey: string, id: ID) => void;
   addComment: (toolKey: string, id: ID, text: string, kind?: Comment['kind']) => void;
   updateComment: (toolKey: string, id: ID, commentId: ID, patch: Partial<Comment>) => void;
-  replaceAll: (d: AppData) => void;
-  resetDemo: () => void;
+  /** Local mode: replace everything. Team mode: add/update everything in the file (nothing is deleted). */
+  replaceAll: (d: AppData) => Promise<void>;
+  resetDemo: () => Promise<void>;
+  removeDemo: () => Promise<void>;
   clearAll: () => void;
   storageOk: boolean;
+  /** Set in team mode. */
+  team: TeamInfo | null;
+  loading: boolean;
+  syncError: string;
+  dismissSyncError: () => void;
+  refresh: () => Promise<void>;
 }
 
 const StoreContext = createContext<StoreApi | null>(null);
@@ -74,12 +94,44 @@ export function nextNumber(records: ToolRecord[], projectId: ID, prefix: string,
   return `${prefix}${String(max + 1).padStart(pad, '0')}`;
 }
 
-export function StoreProvider({ children }: { children: ReactNode }) {
-  const [data, setData] = useState<AppData>(loadData);
-  const [storageOk, setStorageOk] = useState(true);
-  const saveTimer = useRef<number | undefined>(undefined);
+const upsertById = <T extends { id: ID }>(list: T[], item: T) =>
+  list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item];
 
+/** Apply a change from the server (ours or a teammate's) to local state. */
+function applyChange(d: AppData, c: remote.Change): AppData {
+  const id = c.row?.id ?? c.oldId;
+  if (!id) return d;
+  switch (c.table) {
+    case 'projects':
+      return { ...d, projects: c.row ? upsertById(d.projects, { ...(c.row.data as Project), id }) : d.projects.filter((x) => x.id !== id) };
+    case 'companies':
+      return { ...d, companies: c.row ? upsertById(d.companies, { ...(c.row.data as Company), id }) : d.companies.filter((x) => x.id !== id) };
+    case 'contacts':
+      return { ...d, contacts: c.row ? upsertById(d.contacts, remote.contactFromRow(c.row as never)) : d.contacts.filter((x) => x.id !== id) };
+    case 'app_settings':
+      return c.row && id === 'main' ? { ...d, settings: { ...d.settings, companyName: String((c.row.data as { companyName?: string }).companyName ?? '') } } : d;
+    case 'records': {
+      if (!c.row) {
+        return { ...d, records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => r.id !== id)])) };
+      }
+      const tool = c.row.tool ?? '';
+      const rec = remote.recordFromRow(c.row as never);
+      return { ...d, records: { ...d.records, [tool]: upsertById(d.records[tool] ?? [], rec) } };
+    }
+  }
+}
+
+export function StoreProvider({ children, team }: { children: ReactNode; team?: TeamInfo }) {
+  const [data, setData] = useState<AppData>(() => (TEAM_MODE ? emptyData() : loadData()));
+  const [storageOk, setStorageOk] = useState(true);
+  const [loading, setLoading] = useState(TEAM_MODE);
+  const [syncError, setSyncError] = useState('');
+  const saveTimer = useRef<number | undefined>(undefined);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+
+  /* ----- local mode: persist to this browser ----- */
   useEffect(() => {
+    if (TEAM_MODE) return;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       try {
@@ -92,50 +144,157 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(saveTimer.current);
   }, [data]);
 
-  const userId = data.settings.currentUserId;
+  /* ----- team mode: load, live updates, refresh on focus ----- */
+  const refresh = useCallback(async () => {
+    if (!TEAM_MODE) return;
+    try {
+      const fresh = await remote.fetchAll();
+      setData(fresh);
+    } catch (e) {
+      setSyncError(`Couldn't load the latest data: ${remote.errorText(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-  const ctx = useCallback((project?: Project): Ctx => ({ data, project, userId }), [data, userId]);
+  useEffect(() => {
+    if (!TEAM_MODE) return;
+    void refresh();
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = remote.subscribe((c) => setData((d) => applyChange(d, c)));
+    } catch {
+      // Live updates are optional; focus refresh below still keeps data current.
+    }
+    let last = Date.now();
+    const onFocus = () => {
+      if (document.visibilityState === 'visible' && Date.now() - last > 15000) {
+        last = Date.now();
+        void refresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onFocus);
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(onFocus, 120000);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', onFocus);
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+
+  /** Send a change to the server, in order. On failure, show it and reload the truth. */
+  const push = useCallback(
+    (op: () => Promise<unknown>) => {
+      if (!TEAM_MODE) return;
+      queue.current = queue.current
+        .then(op)
+        .catch((e) => {
+          setSyncError(`Your last change didn't save: ${remote.errorText(e)}. Showing the latest saved data.`);
+          void refresh();
+        });
+    },
+    [refresh],
+  );
+
+  // In team mode you are the directory person whose email matches your sign-in.
+  const userId = useMemo(() => {
+    if (!team) return data.settings.currentUserId;
+    return data.contacts.find((c) => c.email?.trim().toLowerCase() === team.email)?.id ?? '';
+  }, [team, data.contacts, data.settings.currentUserId]);
+
+  const view = useMemo<AppData>(() => (team ? { ...data, settings: { ...data.settings, currentUserId: userId } } : data), [data, team, userId]);
+
+  const ctx = useCallback((project?: Project): Ctx => ({ data: view, project, userId }), [view, userId]);
 
   const mutate = useCallback((fn: (d: AppData) => AppData) => setData((d) => fn(d)), []);
 
   const api = useMemo<StoreApi>(() => {
-    const upsert = <T extends { id: ID }>(list: T[], item: T) =>
-      list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item];
+    const event = (text: string): Comment => ({ id: uid('c'), authorId: userId, date: new Date().toISOString(), text, kind: 'event' });
+    const findRecord = (toolKey: string, id: ID) => (data.records[toolKey] ?? []).find((r) => r.id === id);
+    const mapRecord = (toolKey: string, id: ID, fn: (r: ToolRecord) => ToolRecord) =>
+      mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).map((r) => (r.id === id ? fn(r) : r)) } }));
 
-    const event = (text: string, authorId: ID): Comment => ({ id: uid('c'), authorId, date: new Date().toISOString(), text, kind: 'event' });
+    const importEverything = async (d: AppData) => {
+      await remote.upsertRows('companies', d.companies);
+      await remote.upsertRows('contacts', d.contacts);
+      await remote.upsertRows('projects', d.projects);
+      await remote.upsertRecords(Object.entries(d.records).flatMap(([tool, list]) => list.map((r) => ({ tool, r }))));
+      if (d.settings.companyName && !data.settings.companyName) await remote.saveCompanyName(d.settings.companyName);
+      await refresh();
+    };
 
     return {
-      data,
+      data: view,
       userId,
       ctx,
       storageOk,
-      updateSettings: (patch) => mutate((d) => ({ ...d, settings: { ...d.settings, ...patch } })),
-      saveProject: (p) => mutate((d) => ({ ...d, projects: upsert(d.projects, p) })),
-      deleteProject: (id) =>
+      team: team ?? null,
+      loading,
+      syncError,
+      dismissSyncError: () => setSyncError(''),
+      refresh,
+      updateSettings: (patch) => {
+        if (team) {
+          // Who you are comes from your sign-in; only the company name is shared.
+          if (patch.companyName !== undefined) {
+            mutate((d) => ({ ...d, settings: { ...d.settings, companyName: patch.companyName! } }));
+            push(() => remote.saveCompanyName(patch.companyName!));
+          }
+          return;
+        }
+        mutate((d) => ({ ...d, settings: { ...d.settings, ...patch } }));
+      },
+      saveProject: (p) => {
+        mutate((d) => ({ ...d, projects: upsertById(d.projects, p) }));
+        push(() => remote.upsertRows('projects', [p]));
+      },
+      deleteProject: (id) => {
+        const touched = data.contacts.filter((c) => c.projectIds.includes(id)).map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) }));
         mutate((d) => ({
           ...d,
           projects: d.projects.filter((p) => p.id !== id),
           contacts: d.contacts.map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) })),
           records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => r.projectId !== id)])),
-        })),
-      saveCompany: (c) => mutate((d) => ({ ...d, companies: upsert(d.companies, c) })),
-      deleteCompany: (id) =>
-        mutate((d) => ({ ...d, companies: d.companies.filter((c) => c.id !== id), contacts: d.contacts.filter((c) => c.companyId !== id) })),
-      saveContact: (c) => mutate((d) => ({ ...d, contacts: upsert(d.contacts, c) })),
-      deleteContact: (id) => mutate((d) => ({ ...d, contacts: d.contacts.filter((c) => c.id !== id) })),
+        }));
+        push(async () => {
+          await remote.deleteRows('projects', [id]); // records go with it
+          await remote.upsertRows('contacts', touched);
+        });
+      },
+      saveCompany: (c) => {
+        mutate((d) => ({ ...d, companies: upsertById(d.companies, c) }));
+        push(() => remote.upsertRows('companies', [c]));
+      },
+      deleteCompany: (id) => {
+        const people = data.contacts.filter((c) => c.companyId === id).map((c) => c.id);
+        mutate((d) => ({ ...d, companies: d.companies.filter((c) => c.id !== id), contacts: d.contacts.filter((c) => c.companyId !== id) }));
+        push(async () => {
+          await remote.deleteRows('contacts', people);
+          await remote.deleteRows('companies', [id]);
+        });
+      },
+      saveContact: (c) => {
+        mutate((d) => ({ ...d, contacts: upsertById(d.contacts, c) }));
+        push(() => remote.upsertRows('contacts', [c]));
+      },
+      deleteContact: (id) => {
+        mutate((d) => ({ ...d, contacts: d.contacts.filter((c) => c.id !== id) }));
+        push(() => remote.deleteRows('contacts', [id]));
+      },
       createRecord: (toolKey, projectId, values) => {
         const tool = getTool(toolKey)!;
         const now = new Date().toISOString();
-        const list = data.records[toolKey] ?? [];
         const record: ToolRecord = {
           ...values,
           id: uid('r'),
           projectId,
-          number: nextNumber(list, projectId, tool.numberPrefix, tool.numberPad),
+          number: nextNumber(data.records[toolKey] ?? [], projectId, tool.numberPrefix, tool.numberPad),
           createdAt: now,
           updatedAt: now,
           createdById: userId,
-          comments: [event(`Created ${nounLower(tool.singular)}`, userId)],
+          comments: [event(`Created ${nounLower(tool.singular)}`)],
           attachments: (values.attachments as ToolRecord['attachments']) ?? [],
         };
         mutate((d) => {
@@ -144,61 +303,75 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           record.number = nextNumber(current, projectId, tool.numberPrefix, tool.numberPad);
           return { ...d, records: { ...d.records, [toolKey]: [...current, record] } };
         });
+        push(async () => {
+          // The server hands out the final number so teammates never get duplicates.
+          const number = await remote.createRecord(tool, record);
+          if (number !== record.number) mapRecord(toolKey, record.id, (r) => ({ ...r, number }));
+        });
         return record;
       },
       updateRecord: (toolKey, id, patch) => {
         const tool = getTool(toolKey);
-        mutate((d) => {
-          const list = d.records[toolKey] ?? [];
-          return {
-            ...d,
-            records: {
-              ...d.records,
-              [toolKey]: list.map((r) => {
-                if (r.id !== id) return r;
-                const next: ToolRecord = { ...r, ...patch, updatedAt: new Date().toISOString() };
-                const sf = tool?.statusField;
-                if (sf && patch[sf] !== undefined && patch[sf] !== r[sf]) {
-                  next.comments = [...(next.comments ?? []), event(`Changed status from ${String(r[sf] ?? '—')} to ${String(patch[sf])}`, userId)];
-                  const dateKey = tool?.statusDates?.[String(patch[sf])];
-                  if (dateKey && !patch[dateKey]) next[dateKey] = todayISO();
-                }
-                return next;
-              }),
-            },
-          };
-        });
+        const current = findRecord(toolKey, id);
+        const full: Record<string, unknown> = { ...patch, updatedAt: new Date().toISOString() };
+        let ev: Comment | undefined;
+        const sf = tool?.statusField;
+        if (current && sf && patch[sf] !== undefined && patch[sf] !== current[sf]) {
+          ev = event(`Changed status from ${String(current[sf] ?? '—')} to ${String(patch[sf])}`);
+          const dateKey = tool?.statusDates?.[String(patch[sf])];
+          if (dateKey && !patch[dateKey]) full[dateKey] = todayISO();
+        }
+        mapRecord(toolKey, id, (r) => ({ ...r, ...full, comments: ev ? [...(r.comments ?? []), ev] : r.comments }));
+        push(() => (ev ? remote.appendComment(id, ev, full) : remote.patchRecord(id, full)));
       },
       deleteRecord: (toolKey, id) => {
-        const rec = (data.records[toolKey] ?? []).find((r) => r.id === id);
-        rec?.attachments?.forEach((a) => void deleteFile(a.id));
+        findRecord(toolKey, id)?.attachments?.forEach((a) => void deleteFile(a.id));
         mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).filter((r) => r.id !== id) } }));
+        push(() => remote.deleteRows('records', [id]));
       },
-      addComment: (toolKey, id, text, kind = 'comment') =>
-        mutate((d) => ({
-          ...d,
-          records: {
-            ...d.records,
-            [toolKey]: (d.records[toolKey] ?? []).map((r) =>
-              r.id === id
-                ? { ...r, updatedAt: new Date().toISOString(), comments: [...(r.comments ?? []), { id: uid('c'), authorId: userId, date: new Date().toISOString(), text, kind }] }
-                : r,
-            ),
-          },
-        })),
-      updateComment: (toolKey, id, commentId, patch) =>
-        mutate((d) => ({
-          ...d,
-          records: {
-            ...d.records,
-            [toolKey]: (d.records[toolKey] ?? []).map((r) =>
-              r.id === id ? { ...r, comments: r.comments.map((c) => (c.id === commentId ? { ...c, ...patch } : c)) } : r,
-            ),
-          },
-        })),
-      replaceAll: (d) => setData(normalize(d)),
-      resetDemo: () => setData(buildSeedData()),
-      clearAll: () =>
+      addComment: (toolKey, id, text, kind = 'comment') => {
+        const now = new Date().toISOString();
+        const c: Comment = { id: uid('c'), authorId: userId, date: now, text, kind };
+        mapRecord(toolKey, id, (r) => ({ ...r, updatedAt: now, comments: [...(r.comments ?? []), c] }));
+        push(() => remote.appendComment(id, c, { updatedAt: now }));
+      },
+      updateComment: (toolKey, id, commentId, patch) => {
+        const r = findRecord(toolKey, id);
+        if (!r) return;
+        const comments = r.comments.map((c) => (c.id === commentId ? { ...c, ...patch } : c));
+        mapRecord(toolKey, id, (x) => ({ ...x, comments: x.comments.map((c) => (c.id === commentId ? { ...c, ...patch } : c)) }));
+        push(() => remote.patchRecord(id, { comments }));
+      },
+      replaceAll: async (d) => {
+        if (!team) {
+          setData(normalize(d));
+          return;
+        }
+        await importEverything(normalize(d));
+      },
+      resetDemo: async () => {
+        if (!team) {
+          setData(buildSeedData());
+          return;
+        }
+        await importEverything(buildSeedData());
+      },
+      removeDemo: async () => {
+        if (!team) return;
+        const s = buildSeedData();
+        const demoProjects = new Set(s.projects.map((p) => p.id));
+        const demoContacts = new Set(s.contacts.map((c) => c.id));
+        const keepers = data.contacts.filter((c) => !demoContacts.has(c.id) && c.projectIds.some((p) => demoProjects.has(p))).map((c) => ({ ...c, projectIds: c.projectIds.filter((p) => !demoProjects.has(p)) }));
+        await remote.deleteRows('projects', [...demoProjects]);
+        await remote.deleteRows('contacts', [...demoContacts]);
+        // Keep a demo company if someone real now works for it.
+        const stillUsed = new Set(data.contacts.filter((c) => !demoContacts.has(c.id)).map((c) => c.companyId));
+        await remote.deleteRows('companies', s.companies.map((c) => c.id).filter((id) => !stillUsed.has(id)));
+        await remote.upsertRows('contacts', keepers);
+        await refresh();
+      },
+      clearAll: () => {
+        if (team) return;
         setData((d) => {
           const me = d.contacts.find((c) => c.id === d.settings.currentUserId);
           const myCo = me ? d.companies.find((c) => c.id === me.companyId) : undefined;
@@ -210,9 +383,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             contacts: me ? [{ ...me, projectIds: [] }] : [],
             records: {},
           };
-        }),
+        });
+      },
     };
-  }, [data, userId, ctx, mutate, storageOk]);
+  }, [data, view, userId, ctx, mutate, storageOk, team, loading, syncError, refresh, push]);
 
   return <StoreContext.Provider value={api}>{children}</StoreContext.Provider>;
 }
