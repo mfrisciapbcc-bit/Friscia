@@ -1,0 +1,5 @@
+# Security headers for Netlify (works for Git-connected sites and drag-and-drop deploys).
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin

@@ -52,6 +52,8 @@ Once it's live, every change to the code in GitHub redeploys the site automatica
 
 If you add or change the environment variables after the first deploy, go to **Deploys** → **Trigger deploy** → **Deploy site** so the site picks them up.
 
+**Published by drag and drop instead?** A site created by dropping a built zip on **app.netlify.com/drop** works the same, but it doesn't update itself when the code changes. To update it, drop a new build on the site's **Deploys** page. To switch to automatic updates later, use **Project configuration** → **Build & deploy** → **Link repository**, and add the two environment variables above.
+
 ## Part 3: First sign-in, about 3 minutes
 
 1. Open your new site and click **Create an account**. Use the same email you put in `schema.sql`.
