@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AppData, Comment, Company, Contact, Project, StoredMarkup, ToolRecord } from './types';
 import type { ToolDef } from './tools';
+import { DEFAULT_AI_MODEL } from './aiModels';
 
 /**
  * Team mode: when the site is built with VITE_SUPABASE_URL and
@@ -311,4 +312,43 @@ export async function getInvite(): Promise<Invite | null> {
 /** Admins only. Pass a new code to turn the link on or reset it, or null to turn it off. */
 export async function setInvite(code: string | null) {
   check(await sb().rpc('set_invite', { p_code: code }));
+}
+
+/* ---------- AI assistant ---------- */
+
+/**
+ * Where the assistant's relay lives: a small server function in the team's Supabase
+ * project. It holds the AI key (the browser never sees it), checks that the caller is
+ * on the team, and passes the conversation to the AI service.
+ */
+export function assistantEndpoint(): string {
+  return `${url}/functions/v1/assistant`;
+}
+
+/** What the browser sends so the relay can check who is asking. Null when signed out. */
+export async function assistantAuth(): Promise<{ token: string; apikey: string } | null> {
+  const { data } = await sb().auth.getSession();
+  const token = data.session?.access_token;
+  return token && key ? { token, apikey: key } : null;
+}
+
+export interface AiSettings {
+  /** One of the ids in aiModels.ts. */
+  model: string;
+  /** How many requests each person may send per day. */
+  dailyLimit: number;
+}
+
+export const DEFAULT_AI_SETTINGS: AiSettings = { model: DEFAULT_AI_MODEL, dailyLimit: 300 };
+
+/** The team's assistant settings, chosen by an admin on the Team page. Falls back to the defaults. */
+export async function getAiSettings(): Promise<AiSettings> {
+  try {
+    const { data, error } = await sb().from('ai_settings').select('model, daily_limit').eq('id', 'main').maybeSingle();
+    if (error || !data) return DEFAULT_AI_SETTINGS;
+    const row = data as { model?: string | null; daily_limit?: number | null };
+    return { model: row.model || DEFAULT_AI_SETTINGS.model, dailyLimit: row.daily_limit ?? DEFAULT_AI_SETTINGS.dailyLimit };
+  } catch {
+    return DEFAULT_AI_SETTINGS;
+  }
 }
