@@ -176,6 +176,53 @@ export function mergeIntoExisting(incoming: AppData, existing: AppData): AppData
   };
 }
 
+let demoCompanyIds: Set<string> | null = null;
+
+/**
+ * The company new team members are filed under: the one named in Settings,
+ * or the only general contractor in the directory. Never one of the practice
+ * (demo) companies, and never a guess between several candidates.
+ */
+export function homeCompany(d: AppData): Company | undefined {
+  demoCompanyIds ??= new Set(buildSeedData().companies.map((c) => c.id));
+  const real = d.companies.filter((c) => !demoCompanyIds!.has(c.id));
+  const named = normName(d.settings.companyName);
+  const byName = named ? real.filter((c) => normName(c.name) === named) : [];
+  if (byName.length) return byName[0];
+  const contractors = real.filter((c) => c.type === 'General Contractor');
+  return contractors.length === 1 ? contractors[0] : undefined;
+}
+
+/** Directory id for a person created from their sign-in: a pure function of the email, so it can't be created twice. */
+export function selfContactId(email: string): string {
+  return 'ct_self_' + Array.from(new TextEncoder().encode(email), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * What to do for a signed-in person nobody in the directory matches by email:
+ * create them under the home company, attach them to their existing entry
+ * there (same name, no email on record), or nothing when it isn't clear-cut.
+ */
+export function planSelfLink(d: AppData, email: string, rawName: string): { kind: 'create' | 'attach'; contact: Contact } | null {
+  const name = rawName.trim();
+  if (!email || !name) return null; // older account with no name on file: the "link yourself" bar covers it
+  if (d.contacts.some((c) => normEmail(c.email) === email)) return null; // already linked
+  const home = homeCompany(d);
+  if (!home) return null; // nothing to file them under yet
+  // A same-name person at another firm is a different person: only look inside the home company.
+  const sameName = d.contacts.filter((c) => c.companyId === home.id && normName(c.name) === normName(name));
+  if (sameName.length === 0) {
+    return { kind: 'create', contact: { id: selfContactId(email), companyId: home.id, name, title: '', email, phone: '', projectIds: d.projects.map((p) => p.id) } };
+  }
+  if (sameName.length === 1 && !normEmail(sameName[0]!.email)) {
+    // Already listed (for example from job files) with no email on record: this is them.
+    return { kind: 'attach', contact: { ...sameName[0]!, email } };
+  }
+  // Someone with this name is already tied to another email. Don't guess and don't
+  // create a double: they confirm who they are from the "link yourself" bar.
+  return null;
+}
+
 export function StoreProvider({ children, team }: { children: ReactNode; team?: TeamInfo }) {
   const [data, setData] = useState<AppData>(() => (TEAM_MODE ? emptyData() : loadData()));
   const [storageOk, setStorageOk] = useState(true);
@@ -183,6 +230,13 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   const [syncError, setSyncError] = useState('');
   const saveTimer = useRef<number | undefined>(undefined);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const teamRef = useRef(team);
+  teamRef.current = team;
+  /** True while this tab is writing an import, so nothing reacts to a half-written directory. */
+  const importing = useRef(false);
+  const selfLinkTried = useRef(false);
+  /** Runs after every complete load; set further down once `push` exists. */
+  const afterLoad = useRef<(fresh: AppData) => void>(() => {});
 
   /* ----- local mode: persist to this browser ----- */
   useEffect(() => {
@@ -205,6 +259,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     try {
       const fresh = await remote.fetchAll();
       setData(fresh);
+      afterLoad.current(fresh);
     } catch (e) {
       setSyncError(`Couldn't load the latest data: ${remote.errorText(e)}`);
     } finally {
@@ -266,30 +321,24 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   const mutate = useCallback((fn: (d: AppData) => AppData) => setData((d) => fn(d)), []);
 
   // First arrival: put the person in the directory so there is nothing left for them to set up.
-  // Runs once per sign-in, only when no directory entry already carries their email.
-  const autoLinked = useRef(false);
-  useEffect(() => {
-    if (!team || loading || userId || autoLinked.current) return;
-    const name = team.name.trim();
-    if (!name) return; // older account with no name on file: the "link yourself" bar covers it
-    const home = data.companies.find((c) => normName(c.name) === normName(data.settings.companyName)) ?? data.companies.find((c) => c.type === 'General Contractor');
-    if (!home) return; // nothing to file them under yet (empty database)
-    autoLinked.current = true;
-    const sameName = data.contacts.filter((c) => normName(c.name) === normName(name));
-    let contact: Contact;
-    if (sameName.length === 0) {
-      contact = { id: uid('ct'), companyId: home.id, name, title: '', email: team.email, phone: '', projectIds: [] };
-    } else if (sameName.length === 1 && !normEmail(sameName[0]!.email)) {
-      // Already listed (for example from job files) with no email on record: this is them.
-      contact = { ...sameName[0]!, email: team.email };
+  // Decided only from a complete, freshly loaded copy of the data (never from half-arrived live
+  // updates, and never in the middle of an import), and at most once per sign-in.
+  afterLoad.current = (fresh) => {
+    const t = teamRef.current;
+    if (!t || importing.current || selfLinkTried.current) return;
+    const plan = planSelfLink(fresh, t.email, t.name);
+    if (!plan) return;
+    selfLinkTried.current = true;
+    const { contact } = plan;
+    if (plan.kind === 'create') {
+      // The id comes from the email, so a second tab or device writes the same entry, not a double.
+      setData((d) => (d.contacts.some((c) => c.id === contact.id) ? d : { ...d, contacts: [...d.contacts, contact] }));
+      push(() => remote.insertRowsIfAbsent('contacts', [contact]));
     } else {
-      // Someone with this name is already tied to another email. Don't guess, and don't
-      // create a double: they confirm who they are from the "link yourself" bar.
-      return;
+      setData((d) => ({ ...d, contacts: upsertById(d.contacts, contact) }));
+      push(() => remote.upsertRows('contacts', [contact]));
     }
-    setData((d) => ({ ...d, contacts: upsertById(d.contacts, contact) }));
-    push(() => remote.upsertRows('contacts', [contact]));
-  }, [team, loading, userId, data.companies, data.contacts, data.settings.companyName, push]);
+  };
 
   const api = useMemo<StoreApi>(() => {
     const event = (text: string): Comment => ({ id: uid('c'), authorId: userId, date: new Date().toISOString(), text, kind: 'event' });
@@ -297,13 +346,19 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     const mapRecord = (toolKey: string, id: ID, fn: (r: ToolRecord) => ToolRecord) =>
       mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).map((r) => (r.id === id ? fn(r) : r)) } }));
 
-    const importEverything = async (incoming: AppData) => {
+    const importEverything = async (incoming: AppData, opts: { keepCompanyName?: boolean } = {}) => {
       const d = mergeIntoExisting(incoming, data);
-      await remote.upsertRows('companies', d.companies);
-      await remote.upsertRows('contacts', d.contacts);
-      await remote.upsertRows('projects', d.projects);
-      await remote.upsertRecords(Object.entries(d.records).flatMap(([tool, list]) => list.map((r) => ({ tool, r }))));
-      if (d.settings.companyName && !data.settings.companyName) await remote.saveCompanyName(d.settings.companyName);
+      importing.current = true;
+      try {
+        await remote.upsertRows('companies', d.companies);
+        await remote.upsertRows('contacts', d.contacts);
+        await remote.upsertRows('projects', d.projects);
+        await remote.upsertRecords(Object.entries(d.records).flatMap(([tool, list]) => list.map((r) => ({ tool, r }))));
+        // A real backup names your company; the practice projects must not (it decides where new people are filed).
+        if (!opts.keepCompanyName && d.settings.companyName && !data.settings.companyName) await remote.saveCompanyName(d.settings.companyName);
+      } finally {
+        importing.current = false;
+      }
       await refresh();
     };
 
@@ -436,7 +491,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
           setData(buildSeedData());
           return;
         }
-        await importEverything(buildSeedData());
+        await importEverything(buildSeedData(), { keepCompanyName: true });
       },
       removeDemo: async () => {
         if (!team) return;

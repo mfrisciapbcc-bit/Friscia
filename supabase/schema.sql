@@ -5,9 +5,10 @@
 -- paste -> Run. It is safe to run again later (for example after an
 -- app update); it will not delete data.
 --
--- BEFORE YOU RUN IT: change the email address in step 7 at the bottom
--- to the email you will sign in with. That account becomes the first
--- admin, and admins add everyone else from the app's Team page.
+-- THE FIRST TIME YOU RUN IT: change the email address in step 7 at the
+-- bottom to the email you will sign in with. That account becomes the
+-- first admin, and admins bring everyone else in from the app's Team page.
+-- On later runs there is nothing to edit.
 -- =====================================================================
 
 
@@ -108,6 +109,65 @@ begin
   return true;
 end;
 $$;
+
+
+-- 1c. Safety rails on the team list -------------------------------------------
+-- These run inside the database, so they hold no matter how a change is made.
+
+-- Removing someone resets the invite link in the same step, so the link
+-- they knew can't be used to walk back in. (Only if a link is on.)
+create or replace function public.invite_reset_on_removal() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  update public.team_invite
+     set code = replace(gen_random_uuid()::text, '-', ''),
+         set_at = now(),
+         set_by = coalesce(auth.jwt() ->> 'email', 'removal')
+   where id = 'main' and code is not null;
+  return null;
+end;
+$$;
+
+drop trigger if exists invite_reset_on_removal on public.members;
+create trigger invite_reset_on_removal after delete on public.members
+  for each row execute function public.invite_reset_on_removal();
+
+-- Admin rights can only go to someone who already has an account, so an
+-- admin slot can never sit waiting for whoever signs up with that email
+-- first. And the team always keeps at least one admin.
+-- (Step 7 below, run from the SQL Editor, is the one exception: it names the
+-- very first admin before any account exists.)
+create or replace function public.members_guard() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op in ('INSERT', 'UPDATE') and new.role = 'admin' then
+    -- Changes made from the app carry the signed-in person's email; the SQL Editor does not.
+    if coalesce(auth.jwt() ->> 'email', '') <> '' then
+      if not exists (select 1 from auth.users u where lower(u.email) = new.email) then
+        raise exception 'This person has to create their account before they can be made an admin.'
+          using errcode = '23514';
+      end if;
+    end if;
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') and old.role = 'admin'
+     and (tg_op = 'DELETE' or new.role <> 'admin' or new.email <> old.email) then
+    if not exists (select 1 from public.members m where m.role = 'admin' and m.email <> old.email) then
+      raise exception 'The team needs at least one admin. Make someone else an admin first.'
+        using errcode = '23514';
+    end if;
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists members_guard on public.members;
+create trigger members_guard before insert or update or delete on public.members
+  for each row execute function public.members_guard();
+
+revoke execute on function public.invite_reset_on_removal(), public.members_guard() from public, anon, authenticated;
 
 
 -- 2. App data ---------------------------------------------------------------
@@ -213,6 +273,8 @@ $$;
 
 
 -- 4. Row-level security: members only ------------------------------------------
+-- The checks are written as (select ...) so Postgres works the answer out once
+-- per request instead of once for every row.
 
 do $$
 declare t text;
@@ -221,19 +283,24 @@ begin
     execute format('alter table public.%I enable row level security', t);
     execute format('drop policy if exists "Team members can read and write" on public.%I', t);
     execute format(
-      'create policy "Team members can read and write" on public.%I for all to authenticated using (public.is_member()) with check (public.is_member())', t);
+      'create policy "Team members can read and write" on public.%I for all to authenticated using ((select public.is_member())) with check ((select public.is_member()))', t);
+    execute format('revoke truncate, references, trigger on public.%I from authenticated', t);
     execute format('grant select, insert, update, delete on public.%I to authenticated', t);
     execute format('revoke all on public.%I from anon', t);
   end loop;
 end $$;
 
+-- The team list itself: admins see and manage everyone; everyone else can
+-- see only their own entry (so a newcomer can't browse the list of emails).
 alter table public.members enable row level security;
 drop policy if exists "Members can see the team" on public.members;
-create policy "Members can see the team" on public.members
-  for select to authenticated using (public.is_member());
+drop policy if exists "Members can see their own entry" on public.members;
+create policy "Members can see their own entry" on public.members
+  for select to authenticated using (email = lower(coalesce(auth.jwt() ->> 'email', '')));
 drop policy if exists "Admins manage the team" on public.members;
 create policy "Admins manage the team" on public.members
-  for all to authenticated using (public.is_admin()) with check (public.is_admin());
+  for all to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+revoke truncate, references, trigger on public.members from authenticated;
 grant select, insert, update, delete on public.members to authenticated;
 revoke all on public.members from anon;
 
@@ -256,13 +323,13 @@ on conflict (id) do nothing;
 
 drop policy if exists "Team members read attachments" on storage.objects;
 create policy "Team members read attachments" on storage.objects
-  for select to authenticated using (bucket_id = 'attachments' and public.is_member());
+  for select to authenticated using (bucket_id = 'attachments' and (select public.is_member()));
 drop policy if exists "Team members upload attachments" on storage.objects;
 create policy "Team members upload attachments" on storage.objects
-  for insert to authenticated with check (bucket_id = 'attachments' and public.is_member());
+  for insert to authenticated with check (bucket_id = 'attachments' and (select public.is_member()));
 drop policy if exists "Team members delete attachments" on storage.objects;
 create policy "Team members delete attachments" on storage.objects
-  for delete to authenticated using (bucket_id = 'attachments' and public.is_member());
+  for delete to authenticated using (bucket_id = 'attachments' and (select public.is_member()));
 
 
 -- 6. Live updates -------------------------------------------------------------
@@ -286,8 +353,25 @@ end $$;
 
 
 -- 7. First admin --------------------------------------------------------------
--- >>> CHANGE THIS to the email you will sign in with, then run the file. <<<
+-- >>> FIRST TIME ONLY: change you@yourcompany.com on the "v_email" line below
+-- >>> to the email you will sign in with, then run the file.
+-- Running the file again later (after an app update)? Leave this as it is:
+-- the placeholder is never added to the team, and your admins are untouched.
 
-insert into public.members (email, role, added_by)
-values (lower('you@yourcompany.com'), 'admin', 'setup')
-on conflict (email) do update set role = 'admin';
+do $$
+declare
+  v_placeholder constant text := 'you@' || 'yourcompany.com';
+  v_email text := lower(trim('you@yourcompany.com'));
+begin
+  if v_email = v_placeholder then
+    if not exists (select 1 from public.members m where m.role = 'admin' and m.email <> v_placeholder) then
+      raise exception 'Step 7: replace you@yourcompany.com with the email you will sign in with, then run the file again.';
+    end if;
+    -- An earlier, unedited run may have added the placeholder as an admin. Remove it.
+    delete from public.members m where m.email = v_placeholder;
+  else
+    insert into public.members (email, role, added_by)
+    values (v_email, 'admin', 'setup')
+    on conflict (email) do update set role = 'admin';
+  end if;
+end $$;

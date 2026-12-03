@@ -71,17 +71,26 @@ const rls = (msg = 'new row violates row-level security policy') => ({ data: nul
 const ok = <T>(data: T) => ({ data, error: null });
 const delay = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 15));
 
+// Mirrors the database's members_guard trigger.
+const NEEDS_ACCOUNT = 'This person has to create their account before they can be made an admin.';
+const NEEDS_ADMIN = 'The team needs at least one admin. Make someone else an admin first.';
+const guardError = (message: string) => ({ data: null, error: { message, code: '23514' } });
+const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+
 class Query {
   private filters: ((r: Row) => boolean)[] = [];
-  private op: 'select' | 'upsert' | 'delete' = 'select';
+  private op: 'select' | 'upsert' | 'update' | 'delete' = 'select';
   private rows: Row[] = [];
+  private patch: Json = {};
+  private ignoreDuplicates = false;
   private rangeFrom = 0;
   private rangeTo = Infinity;
   constructor(private table: string) {}
   select() { return this; }
   order() { return this; }
   range(a: number, b: number) { this.rangeFrom = a; this.rangeTo = b; return this; }
-  upsert(rows: Row | Row[]) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; return this; }
+  upsert(rows: Row | Row[], opts?: { ignoreDuplicates?: boolean }) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; this.ignoreDuplicates = !!opts?.ignoreDuplicates; return this; }
+  update(patch: Json) { this.op = 'update'; this.patch = patch; return this; }
   delete() { this.op = 'delete'; return this; }
   in(col: string, vals: string[]) { this.filters.push((r) => vals.includes(String(r[col]))); return this; }
   eq(col: string, val: string) { this.filters.push((r) => String(r[col]) === val); return this; }
@@ -91,15 +100,36 @@ class Query {
   private run(): { data: unknown; error: unknown } {
     const db = load();
     if (this.table === 'members') {
-      const list = db.members as unknown as Row[];
-      if (this.op === 'select') return ok(isMember() ? list : []);
-      if (!isAdmin()) return this.op === 'delete' ? ok([]) : rls();
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      // Admins see everyone; anyone else sees only their own entry.
+      if (this.op === 'select') return ok(isAdmin() ? db.members : db.members.filter((m) => m.email === me));
+      if (!isAdmin()) return this.op === 'upsert' ? rls() : ok([]);
+      const match = (m: Db['members'][number]) => this.filters.every((f) => f(m as unknown as Row));
+      const otherAdmin = (email: string) => db.members.some((m) => m.role === 'admin' && m.email !== email);
       if (this.op === 'upsert') {
         for (const r of this.rows) {
-          const m = { email: String(r.email), role: String(r.role ?? 'member'), added_at: new Date().toISOString(), added_by: (r.added_by as string) ?? null };
+          const existing = db.members.find((x) => x.email === String(r.email));
+          if (existing && this.ignoreDuplicates) continue;
+          const role = String(r.role ?? 'member');
+          if (role === 'admin' && !db.users[String(r.email)]) return guardError(NEEDS_ACCOUNT);
+          if (existing?.role === 'admin' && role !== 'admin' && !otherAdmin(existing.email)) return guardError(NEEDS_ADMIN);
+          const m = { email: String(r.email), role, added_at: existing?.added_at ?? new Date().toISOString(), added_by: (r.added_by as string) ?? null };
           db.members = [...db.members.filter((x) => x.email !== m.email), m];
         }
-      } else db.members = db.members.filter((m) => !this.filters.every((f) => f(m as unknown as Row)));
+      } else if (this.op === 'update') {
+        for (const m of db.members.filter(match)) {
+          const role = String(this.patch.role ?? m.role);
+          if (role === 'admin' && !db.users[m.email]) return guardError(NEEDS_ACCOUNT);
+          if (m.role === 'admin' && role !== 'admin' && !otherAdmin(m.email)) return guardError(NEEDS_ADMIN);
+          m.role = role;
+        }
+      } else {
+        const gone = db.members.filter(match);
+        for (const m of gone) if (m.role === 'admin' && !otherAdmin(m.email)) return guardError(NEEDS_ADMIN);
+        db.members = db.members.filter((m) => !gone.includes(m));
+        // Mirrors invite_reset_on_removal: every removal resets a live invite link.
+        if (gone.length && db.invite?.code) db.invite = { code: hex(), set_at: new Date().toISOString(), set_by: me || 'removal' };
+      }
       save(db);
       return ok(null);
     }
@@ -107,9 +137,11 @@ class Query {
     const list = db.tables[this.table]!;
     if (this.op === 'select') return ok(isMember() ? list.slice(this.rangeFrom, this.rangeTo + 1) : []);
     if (!isMember()) return this.op === 'delete' ? ok([]) : rls();
+    if (this.op === 'update') return { data: null, error: { message: 'update is not used on this table' } };
     if (this.op === 'upsert') {
       for (const r of this.rows) {
-        const exists = list.some((x) => x.id === r.id);
+        const exists = db.tables[this.table]!.some((x) => x.id === r.id);
+        if (exists && this.ignoreDuplicates) continue;
         const row = { ...r, updated_at: new Date().toISOString(), updated_by: sessionEmail() };
         db.tables[this.table] = exists ? db.tables[this.table]!.map((x) => (x.id === r.id ? row : x)) : [...db.tables[this.table]!, row];
         emit(this.table, exists ? 'UPDATE' : 'INSERT', row);

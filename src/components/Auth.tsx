@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from
 import { LoaderCircle, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { APP_NAME } from '../config';
-import { captureInviteFromUrl, checkMembership, clearPendingInvite, errorText, joinTeam, pendingInvite, supabase, TEAM_MODE } from '../lib/backend';
+import { captureInviteFromUrl, checkMembership, clearPendingInvite, errorText, isInviteHash, joinTeam, pendingInvite, supabase, TEAM_MODE } from '../lib/backend';
 import type { TeamInfo } from '../lib/store';
 import { Button, cx } from './ui';
 
@@ -156,6 +156,7 @@ export function AuthGate({ children }: { children: (team: TeamInfo | undefined) 
   const [isAdmin, setIsAdmin] = useState(false);
   const [error, setError] = useState('');
   const [inviteProblem, setInviteProblem] = useState<InviteProblem>('');
+  const [, setInviteTick] = useState(0);
 
   const check = useCallback(async (s: Session | null) => {
     setSession(s);
@@ -176,13 +177,17 @@ export function AuthGate({ children }: { children: (team: TeamInfo | undefined) 
       }
       // The code has done its job (or is dead): don't leave it in this browser.
       if (member || problem === 'invalid') clearPendingInvite();
-      setInviteProblem(problem);
+      // A later re-check with no code in hand must not wipe an earlier "that link no longer works".
+      if (member || code) setInviteProblem(problem);
       setIsAdmin(admin);
       setPhase(member ? 'ready' : 'notMember');
     } catch (e) {
       const msg = errorText(e);
       setError(msg);
-      setPhase(/could not find the function|PGRST202|does not exist/i.test(msg) ? 'setupNeeded' : 'error');
+      const next: Phase = /could not find the function|PGRST202|does not exist/i.test(msg) ? 'setupNeeded' : 'error';
+      // Already in the app: a failed background re-check (tab refocus, network blip) must not
+      // tear the app down and lose what the person was typing. Only a definite "not a member" does.
+      setPhase((p) => (p === 'ready' ? p : next));
     }
   }, []);
 
@@ -200,9 +205,10 @@ export function AuthGate({ children }: { children: (team: TeamInfo | undefined) 
     // An invite link pasted into a tab that already has the app open only changes the "#" part,
     // so the page doesn't reload: pick the code up here and go again from the home page.
     const onHashChange = () => {
-      if (!/^#\/?join=/.test(window.location.hash)) return;
+      if (!isInviteHash(window.location.hash)) return;
       const captured = captureInviteFromUrl();
       window.location.hash = '/';
+      setInviteTick((n) => n + 1); // redraw: a signed-out tab switches to the "Join your team" form
       if (captured) void supabase!.auth.getSession().then(({ data }) => alive && void check(data.session));
     };
     window.addEventListener('hashchange', onHashChange);

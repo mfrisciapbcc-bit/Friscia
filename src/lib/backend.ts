@@ -105,6 +105,12 @@ export async function upsertRecords(items: { tool: string; r: ToolRecord }[]) {
   }
 }
 
+/** Insert rows that aren't there yet; rows that already exist are left untouched. */
+export async function insertRowsIfAbsent(table: Exclude<EntityTable, 'records'>, items: { id: string }[]) {
+  if (!items.length) return;
+  check(await sb().from(table).upsert(items.map((d) => ({ id: d.id, data: d })), { onConflict: 'id', ignoreDuplicates: true }));
+}
+
 export async function deleteRows(table: EntityTable, ids: string[]) {
   if (!ids.length) return;
   for (let i = 0; i < ids.length; i += 200) check(await sb().from(table).delete().in('id', ids.slice(i, i + 200)));
@@ -173,10 +179,20 @@ export async function listMembers(): Promise<Member[]> {
   return (data ?? []) as Member[];
 }
 
-export async function addMember(email: string, role: Member['role'], addedBy: string) {
-  check(await sb().from('members').upsert({ email: email.trim().toLowerCase(), role, added_by: addedBy }));
+/** Put an email on the team as a regular member. Someone already on the team is left exactly as they are. */
+export async function addMember(email: string, addedBy: string) {
+  check(await sb().from('members').upsert({ email: email.trim().toLowerCase(), role: 'member', added_by: addedBy }, { onConflict: 'email', ignoreDuplicates: true }));
 }
 
+/**
+ * Give or take away admin rights. The database refuses to make someone an
+ * admin before they have created their account, and to demote the last admin.
+ */
+export async function setMemberRole(email: string, role: Member['role']) {
+  check(await sb().from('members').update({ role }).eq('email', email));
+}
+
+/** Removing someone also resets the invite link, inside the database, if one is on. */
 export async function removeMember(email: string) {
   check(await sb().from('members').delete().eq('email', email));
 }
@@ -195,30 +211,34 @@ export const JOINED_BY_INVITE = 'invite link';
 const INVITE_KEY = 'groundwork:invite';
 const INVITE_PARAM = 'join';
 const INVITE_CODE = /^[A-Za-z0-9]{20,64}$/;
+/** An opened-but-unused invite is forgotten after this long, so it can't join whoever uses the browser next week. */
+const INVITE_TTL_MS = 60 * 60 * 1000;
+
+/** True when the address bar is showing an invite link. */
+export function isInviteHash(hash: string): boolean {
+  return new RegExp(`^#/?${INVITE_PARAM}=`).test(hash);
+}
 
 /**
  * If the page was opened from an invite link (…/#join=CODE), remember the
- * code for this browser and take it out of the address bar. The code rides
- * in the part of the address after "#", which browsers never send to any
- * server, so it stays out of hosting logs. (?join=CODE is accepted too.)
+ * code for this browser for an hour and take it out of the address bar.
+ * The code rides in the part of the address after "#", which browsers never
+ * send to any server, so it stays out of hosting logs.
  */
 export function captureInviteFromUrl(): boolean {
   try {
     const url = new URL(window.location.href);
-    const fromHash = new RegExp(`^#/?${INVITE_PARAM}=([^&]+)$`).exec(url.hash)?.[1];
-    const fromQuery = url.searchParams.get(INVITE_PARAM);
-    if (fromHash === undefined && fromQuery === null) return false;
+    if (!isInviteHash(url.hash)) return false;
     let code = '';
     try {
-      code = decodeURIComponent(fromHash ?? fromQuery ?? '').trim();
+      code = decodeURIComponent(url.hash.slice(url.hash.indexOf('=') + 1)).trim();
     } catch {
       // malformed link: treated as no code
     }
-    if (fromHash !== undefined) url.hash = '';
-    url.searchParams.delete(INVITE_PARAM);
+    url.hash = '';
     window.history.replaceState(window.history.state, '', url.toString());
     if (!INVITE_CODE.test(code)) return false;
-    localStorage.setItem(INVITE_KEY, code);
+    localStorage.setItem(INVITE_KEY, JSON.stringify({ code, at: Date.now() }));
     return true;
   } catch {
     // Storage or history unavailable: the person can open the link again.
@@ -228,7 +248,18 @@ export function captureInviteFromUrl(): boolean {
 
 export function pendingInvite(): string {
   try {
-    return localStorage.getItem(INVITE_KEY) ?? '';
+    const raw = localStorage.getItem(INVITE_KEY);
+    if (!raw) return '';
+    let saved: { code?: unknown; at?: unknown } = {};
+    try {
+      saved = JSON.parse(raw) as typeof saved;
+    } catch {
+      // not ours, or damaged: dropped below
+    }
+    const fresh = typeof saved.at === 'number' && Date.now() - saved.at >= 0 && Date.now() - saved.at < INVITE_TTL_MS;
+    if (typeof saved.code === 'string' && INVITE_CODE.test(saved.code) && fresh) return saved.code;
+    localStorage.removeItem(INVITE_KEY);
+    return '';
   } catch {
     return '';
   }

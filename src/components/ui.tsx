@@ -167,19 +167,29 @@ export function Modal({ open, onClose, title, children, footer, wide }: { open: 
   );
 }
 
-/** A delete button that asks for confirmation inline (no browser confirm dialogs). */
-export function ConfirmButton({ label, confirmLabel = 'Yes, delete', onConfirm, icon, size = 'md', prompt = 'Are you sure?' }: { label: string; confirmLabel?: string; onConfirm: () => void; icon?: ReactNode; size?: 'sm' | 'md'; prompt?: string }) {
+/**
+ * A button that asks for confirmation inline (no browser confirm dialogs).
+ * Red by default, for deletes; pass tone="plain" for actions that aren't destructive.
+ */
+export function ConfirmButton({ label, confirmLabel = 'Yes, delete', onConfirm, icon, size = 'md', prompt = 'Are you sure?', tone = 'danger' }: { label: string; confirmLabel?: string; onConfirm: () => void; icon?: ReactNode; size?: 'sm' | 'md'; prompt?: string; tone?: 'danger' | 'plain' }) {
   const [asking, setAsking] = useState(false);
   if (!asking)
     return (
-      <Button variant="danger" size={size} icon={icon} onClick={() => setAsking(true)}>
+      <Button variant={tone === 'danger' ? 'danger' : 'secondary'} size={size} icon={icon} onClick={() => setAsking(true)}>
         {label}
       </Button>
     );
   return (
-    <span className="inline-flex flex-wrap items-center gap-2 rounded-md border border-danger/40 bg-danger-soft px-2 py-1">
-      <span className="text-[13px] font-semibold text-danger">{prompt}</span>
-      <Button size="sm" variant="danger" onClick={onConfirm}>
+    <span className={cx('inline-flex flex-wrap items-center gap-2 rounded-md border px-2 py-1', tone === 'danger' ? 'border-danger/40 bg-danger-soft' : 'border-line-strong bg-surface-2')}>
+      <span className={cx('text-[13px] font-semibold', tone === 'danger' ? 'text-danger' : 'text-ink')}>{prompt}</span>
+      <Button
+        size="sm"
+        variant={tone === 'danger' ? 'danger' : 'primary'}
+        onClick={() => {
+          setAsking(false);
+          onConfirm();
+        }}
+      >
         {confirmLabel}
       </Button>
       <Button size="sm" variant="ghost" onClick={() => setAsking(false)}>
