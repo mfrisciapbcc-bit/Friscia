@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import type { AppData, ID, Project, ToolRecord } from './types';
 import { addDays, todayISO } from './format';
+import { COST_CODE_OPTIONS } from './costCodes';
+import { budgetRowForLine, lineInvoices, roundPercent, type BudgetRow } from '../components/budget/compute';
 
 export type FieldType =
   | 'text'
@@ -115,37 +117,8 @@ export interface ToolDef {
   quiet?: boolean;
 }
 
-export const COST_CODES = [
-  '01-0000 General Requirements',
-  '01-5000 Temporary Facilities',
-  '02-4100 Demolition',
-  '02-8000 Hazardous Material Abatement',
-  '03-3000 Cast-in-Place Concrete',
-  '04-2000 Unit Masonry',
-  '05-1200 Structural Steel',
-  '05-5000 Metal Fabrications',
-  '06-1000 Rough Carpentry',
-  '06-4000 Architectural Woodwork',
-  '07-2100 Insulation',
-  '07-5000 Membrane Roofing',
-  '07-9200 Joint Sealants',
-  '08-1100 Doors & Frames',
-  '08-7100 Door Hardware',
-  '08-8000 Glazing',
-  '09-2900 Gypsum Board',
-  '09-3000 Tiling',
-  '09-5100 Acoustical Ceilings',
-  '09-6500 Resilient Flooring',
-  '09-9100 Painting',
-  '10-2800 Toilet Accessories',
-  '21-1000 Fire Suppression',
-  '22-0000 Plumbing',
-  '23-0000 HVAC',
-  '26-0000 Electrical',
-  '28-3100 Fire Alarm',
-  '31-0000 Earthwork',
-  '32-1200 Asphalt Paving',
-];
+/** The PBCC cost codes, each written the standard way ("7500-01 Roofing"). The list itself lives in costCodes.ts. */
+export const COST_CODES: string[] = COST_CODE_OPTIONS;
 
 const sevenDaysOut = () => addDays(todayISO(), 7);
 const today = () => todayISO();
@@ -651,11 +624,17 @@ const COMMITMENTS: ToolDef = {
   defaultSort: { key: 'number', dir: 'asc' },
 };
 
+/** A figure from the Budget page row for the line's cost code (see components/budget/compute.ts), so the two never disagree. */
+const budgetFigure = (pick: (row: BudgetRow) => number) => (r: ToolRecord, ctx: Ctx) => {
+  const row = budgetRowForLine(ctx.data, r, ctx.project);
+  return row ? pick(row) : 0;
+};
+
 const BUDGET: ToolDef = {
   key: 'budget',
   name: 'Budget',
   singular: 'Budget Line',
-  description: 'Original budget by cost code against approved changes, commitments and projected cost.',
+  description: 'Budget by cost code against change orders, commitments, invoices and projected cost.',
   icon: Wallet,
   group: 'Financials',
   numberPrefix: 'B-',
@@ -663,11 +642,35 @@ const BUDGET: ToolDef = {
   titleField: 'costCode',
   customList: true,
   fields: [
-    { key: 'costCode', label: 'Cost code', type: 'costCode', required: true, span: 4 },
+    { key: 'costCode', label: 'Cost code', type: 'costCode', required: true, span: 4, help: 'Search the company cost codes by number or name. Anything else you type is kept exactly as typed.' },
+    { key: 'companyId', label: 'Sub / vendor', type: 'company', span: 2 },
     { key: 'originalBudget', label: 'Original budget', type: 'currency', required: true, span: 2 },
+    { key: 'percentComplete', label: 'Typed % complete', type: 'percent', span: 2, help: 'Optional. Leave blank and it is worked out from what has been invoiced.' },
+    {
+      key: 'invoices',
+      label: 'Invoices',
+      type: 'table',
+      span: 6,
+      columns: [
+        { key: 'date', label: 'Date', type: 'date' },
+        { key: 'invoiceNo', label: 'Invoice no.', type: 'text' },
+        { key: 'amount', label: 'Amount', type: 'currency' },
+        { key: 'note', label: 'Note', type: 'text' },
+      ],
+      sumColumns: ['amount'],
+    },
     { key: 'notes', label: 'Notes', type: 'textarea', span: 6 },
   ],
-  listColumns: ['costCode', 'originalBudget'],
+  computed: [
+    { key: 'approvedChanges', label: 'Approved COs', kind: 'currency', value: budgetFigure((row) => row.approved) },
+    { key: 'revisedBudget', label: 'Revised budget', kind: 'currency', value: budgetFigure((row) => row.revised) },
+    { key: 'committed', label: 'Committed', kind: 'currency', value: budgetFigure((row) => row.committed) },
+    { key: 'invoicedHere', label: 'Invoices on this line', kind: 'currency', value: (r) => lineInvoices(r).reduce((s, i) => s + i.amount, 0) },
+    { key: 'invoiced', label: 'Invoiced to date', kind: 'currency', value: budgetFigure((row) => row.invoiced) },
+    { key: 'percentShown', label: '% complete', kind: 'percent', value: budgetFigure((row) => roundPercent(row.percentComplete ?? 0)) },
+    { key: 'remaining', label: 'Remaining', kind: 'currency', value: budgetFigure((row) => row.remaining) },
+  ],
+  listColumns: ['costCode', 'companyId', 'originalBudget', 'revisedBudget', 'invoiced', 'percentShown', 'remaining'],
   defaultSort: { key: 'costCode', dir: 'asc' },
 };
 

@@ -46,6 +46,7 @@ export function buildSeedData(): AppData {
     co('co_door', 'Metro Door & Hardware', 'Supplier', 'Doors, Frames & Hardware'),
     co('co_paint', 'Fineline Painting', 'Subcontractor', 'Painting', 'WBE'),
     co('co_steel', 'Ironbridge Steel Fabricators', 'Subcontractor', 'Structural / Misc. Steel'),
+    co('co_rental', 'North Branch Site Rentals', 'Supplier', 'Dumpsters, fencing & barricades'),
   ];
 
   /* ---------- projects ---------- */
@@ -261,95 +262,297 @@ export function buildSeedData(): AppData {
   const sc = (p: string, f: Record<string, unknown>, created: number) =>
     add('commitments', p, { contractType: 'Subcontract', retainagePct: 10, ...f }, { created });
 
-  sc(P1, { title: 'Selective demolition and abatement', companyId: 'co_demo', costCode: '02-4100 Demolition', status: 'Complete', originalValue: 186000, billedToDate: 186000, executedDate: d(-125), startDate: d(-110), completionDate: d(-75), scopeOfWork: 'Selective interior demolition per D-series drawings, ACM floor tile and mastic abatement, haul and disposal.', inclusions: 'Air monitoring, permits, dumpsters', exclusions: 'Unforeseen ACM beyond survey quantities' }, -126);
-  const scMech = sc(P1, { title: 'HVAC – furnish and install', companyId: 'co_mech', costCode: '23-0000 HVAC', status: 'Executed', originalValue: 742000, billedToDate: 296800, executedDate: d(-118), startDate: d(-70), completionDate: d(80), scopeOfWork: 'Complete HVAC per M-series including split systems, VAV boxes, ductwork, controls, testing and balancing.', inclusions: 'TAB, controls, startup, 1-year warranty', exclusions: 'Structural supports beyond Unistrut, roofing patch' }, -119);
-  const scElec = sc(P1, { title: 'Electrical and fire alarm', companyId: 'co_elec', costCode: '26-0000 Electrical', status: 'Executed', originalValue: 618500, billedToDate: 247400, executedDate: d(-117), startDate: d(-70), completionDate: d(100), scopeOfWork: 'Complete electrical per E-series and fire alarm per FA-series.', inclusions: 'Temporary power, fire alarm programming, testing', exclusions: 'ComEd fees' }, -118);
-  sc(P1, { title: 'Framing, drywall and acoustical ceilings', companyId: 'co_dry', costCode: '09-2900 Gypsum Board', status: 'Executed', originalValue: 412000, billedToDate: 98000, executedDate: d(-100), startDate: d(-45), completionDate: d(70), scopeOfWork: 'Metal stud framing, gypsum board, ACT and grid, and LVT flooring.' }, -101);
-  sc(P1, { title: 'Plumbing', companyId: 'co_plumb', costCode: '22-0000 Plumbing', status: 'Executed', originalValue: 298000, billedToDate: 134100, executedDate: d(-116), startDate: d(-70), completionDate: d(90) }, -117);
-  sc(P1, { title: 'Fire sprinkler modifications', companyId: 'co_fp', costCode: '21-1000 Fire Suppression', status: 'Executed', originalValue: 96500, billedToDate: 28950, executedDate: d(-90), startDate: d(-40), completionDate: d(60) }, -91);
-  sc(P1, { title: 'Glazing and storefront replacement', companyId: 'co_glass', costCode: '08-8000 Glazing', status: 'Executed', originalValue: 131200, billedToDate: 52480, executedDate: d(-95), startDate: d(-5), completionDate: d(25) }, -96);
-  sc(P1, { title: 'Doors, frames and hardware – PO', companyId: 'co_door', contractType: 'Purchase Order', costCode: '08-1100 Doors & Frames', status: 'Out for Signature', originalValue: 88400, billedToDate: 0, retainagePct: 0 }, -6);
-  sc(P1, { title: 'Painting and wall coverings', companyId: 'co_paint', costCode: '09-9100 Painting', status: 'Draft', originalValue: 74800, billedToDate: 0 }, -3);
-  sc(P2, { title: 'Slab demolition and concrete', companyId: 'co_demo', costCode: '03-3000 Cast-in-Place Concrete', status: 'Executed', originalValue: 312000, billedToDate: 93600, executedDate: d(-50), startDate: d(-30), completionDate: d(40) }, -52);
-  sc(P2, { title: 'Exhaust capture system and HVAC', companyId: 'co_mech', costCode: '23-0000 HVAC', status: 'Executed', originalValue: 268000, billedToDate: 26800, executedDate: d(-48), startDate: d(20), completionDate: d(120) }, -49);
-  sc(P2, { title: 'Electrical', companyId: 'co_elec', costCode: '26-0000 Electrical', status: 'Out for Signature', originalValue: 174500, billedToDate: 0 }, -10);
-  sc(P4, { title: 'Plumbing', companyId: 'co_plumb', costCode: '22-0000 Plumbing', status: 'Complete', originalValue: 168000, billedToDate: 168000, executedDate: d(-255), startDate: d(-230), completionDate: d(-30) }, -256);
-  sc(P4, { title: 'Ventilation', companyId: 'co_mech', costCode: '23-0000 HVAC', status: 'Executed', originalValue: 62400, billedToDate: 59280, executedDate: d(-250), startDate: d(-200), completionDate: d(-20) }, -251);
+  sc(P1, { title: 'Selective demolition and abatement', companyId: 'co_demo', costCode: '2050-01 Demolition', status: 'Complete', originalValue: 186000, billedToDate: 186000, executedDate: d(-125), startDate: d(-110), completionDate: d(-75), scopeOfWork: 'Selective interior demolition per D-series drawings, ACM floor tile and mastic abatement, haul and disposal.', inclusions: 'Air monitoring, permits, dumpsters', exclusions: 'Unforeseen ACM beyond survey quantities' }, -126);
+  const scMech = sc(P1, { title: 'HVAC – furnish and install', companyId: 'co_mech', costCode: '15500-01 HVAC', status: 'Executed', originalValue: 742000, billedToDate: 296800, executedDate: d(-118), startDate: d(-70), completionDate: d(80), scopeOfWork: 'Complete HVAC per M-series including split systems, VAV boxes, ductwork, controls, testing and balancing.', inclusions: 'TAB, controls, startup, 1-year warranty', exclusions: 'Structural supports beyond Unistrut, roofing patch' }, -119);
+  const scElec = sc(P1, { title: 'Electrical and fire alarm', companyId: 'co_elec', costCode: '16000-01 Electrical', status: 'Executed', originalValue: 618500, billedToDate: 247400, executedDate: d(-117), startDate: d(-70), completionDate: d(100), scopeOfWork: 'Complete electrical per E-series and fire alarm per FA-series.', inclusions: 'Temporary power, fire alarm programming, testing', exclusions: 'ComEd fees' }, -118);
+  sc(P1, { title: 'Framing, drywall and acoustical ceilings', companyId: 'co_dry', costCode: '9250-01 Drywall / Taping', status: 'Executed', originalValue: 412000, billedToDate: 98000, executedDate: d(-100), startDate: d(-45), completionDate: d(70), scopeOfWork: 'Metal stud framing, gypsum board, ACT and grid, and LVT flooring.' }, -101);
+  sc(P1, { title: 'Plumbing', companyId: 'co_plumb', costCode: '15400-01 Plumbing', status: 'Executed', originalValue: 298000, billedToDate: 134100, executedDate: d(-116), startDate: d(-70), completionDate: d(90) }, -117);
+  sc(P1, { title: 'Fire sprinkler modifications', companyId: 'co_fp', costCode: '15300-01 Sprinkler', status: 'Executed', originalValue: 96500, billedToDate: 28950, executedDate: d(-90), startDate: d(-40), completionDate: d(60) }, -91);
+  sc(P1, { title: 'Glazing and storefront replacement', companyId: 'co_glass', costCode: '8800-01 Glazing', status: 'Executed', originalValue: 131200, billedToDate: 52480, executedDate: d(-95), startDate: d(-5), completionDate: d(25) }, -96);
+  sc(P1, { title: 'Doors, frames and hardware – PO', companyId: 'co_door', contractType: 'Purchase Order', costCode: '810-02 Metal Doors & Frames', status: 'Out for Signature', originalValue: 88400, billedToDate: 0, retainagePct: 0 }, -6);
+  sc(P1, { title: 'Painting and wall coverings', companyId: 'co_paint', costCode: '9900-01 Paint & Wallcover', status: 'Draft', originalValue: 74800, billedToDate: 0 }, -3);
+  // Bought without a budget line, so the Budget page has an unbudgeted cost code to show.
+  sc(P1, { title: 'Sidewalk canopy and barricade rental – PO', companyId: 'co_rental', contractType: 'Purchase Order', costCode: '153-05 Barricades', status: 'Executed', originalValue: 6800, billedToDate: 3400, retainagePct: 0, executedDate: d(-112), startDate: d(-110), completionDate: d(20), scopeOfWork: 'Sidewalk canopy, jersey barricades and pedestrian signage at the Foster Ave entrance for the duration of exterior work.' }, -113);
+  sc(P2, { title: 'Slab demolition and concrete', companyId: 'co_demo', costCode: '3300-01 Concrete / Cast-in-Place', status: 'Executed', originalValue: 312000, billedToDate: 93600, executedDate: d(-50), startDate: d(-30), completionDate: d(40) }, -52);
+  sc(P2, { title: 'Exhaust capture system and HVAC', companyId: 'co_mech', costCode: '15500-01 HVAC', status: 'Executed', originalValue: 268000, billedToDate: 26800, executedDate: d(-48), startDate: d(20), completionDate: d(120) }, -49);
+  sc(P2, { title: 'Electrical', companyId: 'co_elec', costCode: '16000-01 Electrical', status: 'Out for Signature', originalValue: 174500, billedToDate: 0 }, -10);
+  sc(P4, { title: 'Plumbing', companyId: 'co_plumb', costCode: '15400-01 Plumbing', status: 'Complete', originalValue: 168000, billedToDate: 168000, executedDate: d(-255), startDate: d(-230), completionDate: d(-30) }, -256);
+  sc(P4, { title: 'Ventilation', companyId: 'co_mech', costCode: '15500-01 HVAC', status: 'Executed', originalValue: 62400, billedToDate: 59280, executedDate: d(-250), startDate: d(-200), completionDate: d(-20) }, -251);
 
   /* Change orders */
   const pco = (p: string, f: Record<string, unknown>, created: number) =>
     add('changeOrders', p, { contract: 'Prime Contract', markupPct: 10, scheduleImpactDays: 0, ...f }, { created });
 
   const pcoParapet = pco(P1, { title: 'Rebuild deteriorated north parapet masonry', reason: 'Unforeseen Condition', status: 'Submitted', rfiId: rfiParapet.id, dateSubmitted: d(-5), dueDate: d(5), scheduleImpactDays: 4, description: `Remove and rebuild top four courses of brick and reinforce CMU backup per ${tag(rfiParapet)} response and SSK-2.`, lineItems: [
-    { costCode: '04-2000 Unit Masonry', description: 'Rebuild brick and CMU backup, grouted #4 verticals', qty: 220, unit: 'SF', unitCost: 62 },
-    { costCode: '02-4100 Demolition', description: 'Remove loose masonry and debris', qty: 1, unit: 'LS', unitCost: 2800 },
-    { costCode: '01-5000 Temporary Facilities', description: 'Additional scaffold rental, 3 weeks', qty: 3, unit: 'WK', unitCost: 650 },
+    { costCode: '4200-01 Masonry', description: 'Rebuild brick and CMU backup, grouted #4 verticals', qty: 220, unit: 'SF', unitCost: 62 },
+    { costCode: '2050-01 Demolition', description: 'Remove loose masonry and debris', qty: 1, unit: 'LS', unitCost: 2800 },
+    { costCode: '103-05 General Conditions', description: 'Additional scaffold rental, 3 weeks', qty: 3, unit: 'WK', unitCost: 650 },
   ] }, -6);
   pco(P1, { title: 'Owner-requested data drops in study rooms', reason: 'Owner Request', status: 'Approved', dateSubmitted: d(-40), dateApproved: d(-28), description: 'Add two data drops per study room (12 rooms) per owner email.', lineItems: [
-    { costCode: '26-0000 Electrical', description: 'Cat6 data drop, box, ring and pull string', qty: 24, unit: 'EA', unitCost: 385 },
+    { costCode: '16000-01 Electrical', description: 'Cat6 data drop, box, ring and pull string', qty: 24, unit: 'EA', unitCost: 385 },
   ] }, -42);
   pco(P1, { title: 'Reroute supply duct around beam at grid C/4', reason: 'Design Error / Omission', status: 'Pending Pricing', rfiId: rfiDuct.id, dueDate: d(10), scheduleImpactDays: 3, description: `Pending ${tag(rfiDuct)} response. Placeholder for duct reroute and possible ceiling revisions.`, lineItems: [
-    { costCode: '23-0000 HVAC', description: 'Reroute 24x14 main as two 18x10 ducts (ROM)', qty: 1, unit: 'LS', unitCost: 8400 },
+    { costCode: '15500-01 HVAC', description: 'Reroute 24x14 main as two 18x10 ducts (ROM)', qty: 1, unit: 'LS', unitCost: 8400 },
   ] }, -8);
   pco(P1, { title: 'Upgrade LVT to owner-selected product', reason: 'Owner Request', status: 'Approved', dateSubmitted: d(-62), dateApproved: d(-50), description: 'Owner selected a premium LVT collection.', lineItems: [
-    { costCode: '09-6500 Resilient Flooring', description: 'Material upgrade', qty: 4200, unit: 'SF', unitCost: 1.85 },
+    { costCode: '9650-01 Resilient Flooring', description: 'Material upgrade', qty: 4200, unit: 'SF', unitCost: 1.85 },
   ] }, -64);
   pco(P1, { title: 'Credit: delete exterior bike rack', reason: 'Value Engineering', status: 'Approved', dateSubmitted: d(-75), dateApproved: d(-66), description: 'Owner to furnish bike racks under separate contract.', lineItems: [
-    { costCode: '01-0000 General Requirements', description: 'Delete bike rack and footings', qty: -1, unit: 'LS', unitCost: 6400 },
+    { costCode: '103-05 General Conditions', description: 'Delete bike rack and footings', qty: -1, unit: 'LS', unitCost: 6400 },
   ] }, -76);
   pco(P1, { title: 'Brightline – study room data drops', contract: 'Commitment', commitmentId: scElec.id, reason: 'Owner Request', status: 'Approved', markupPct: 0, dateSubmitted: d(-38), dateApproved: d(-27), lineItems: [
-    { costCode: '26-0000 Electrical', description: 'Data drops per owner request', qty: 24, unit: 'EA', unitCost: 320 },
+    { costCode: '16000-01 Electrical', description: 'Data drops per owner request', qty: 24, unit: 'EA', unitCost: 320 },
   ] }, -39);
   pco(P1, { title: 'Midwest Mechanical – duct reroute at C/4', contract: 'Commitment', commitmentId: scMech.id, reason: 'Design Error / Omission', status: 'Pending Pricing', markupPct: 0, rfiId: rfiDuct.id, dueDate: d(7), lineItems: [
-    { costCode: '23-0000 HVAC', description: 'ROM pending RFI response', qty: 1, unit: 'LS', unitCost: 7600 },
+    { costCode: '15500-01 HVAC', description: 'ROM pending RFI response', qty: 1, unit: 'LS', unitCost: 7600 },
   ] }, -7);
   pco(P2, { title: 'Additional slab removal – 10" slab in bay 2', reason: 'Unforeseen Condition', status: 'Submitted', dateSubmitted: d(-3), dueDate: d(11), scheduleImpactDays: 2, lineItems: [
-    { costCode: '03-3000 Cast-in-Place Concrete', description: 'Additional saw-cut, breakout and haul (2" over 1,850 SF)', qty: 11.4, unit: 'CY', unitCost: 840 },
+    { costCode: '3300-01 Concrete / Cast-in-Place', description: 'Additional saw-cut, breakout and haul (2" over 1,850 SF)', qty: 11.4, unit: 'CY', unitCost: 840 },
   ] }, -4);
   pco(P4, { title: 'Additional ADA grab bars at family restroom', reason: 'Code Requirement', status: 'Approved', dateSubmitted: d(-120), dateApproved: d(-110), lineItems: [
-    { costCode: '10-2800 Toilet Accessories', description: 'Grab bars with blocking', qty: 4, unit: 'EA', unitCost: 410 },
+    { costCode: '1080-02 Toilet Accessories', description: 'Grab bars with blocking', qty: 4, unit: 'EA', unitCost: 410 },
   ] }, -122);
 
-  /* Budget */
-  const budget = (p: string, lines: [string, number][]) => lines.forEach(([costCode, originalBudget]) => add('budget', p, { costCode, originalBudget }, { created: -120 }));
+  /*
+    Budget — laid out like the company budget sheet: subcontractors, general conditions, then
+    projected profit, adding up to the contract amount. Cost codes are the company's own
+    ("CODE-DIST Description") and match the commitments and change-order lines above, so
+    everything rolls up on the Budget page. Subs bill through their commitments; general
+    conditions costs are logged as invoices on the budget line.
+  */
+  type Inv = [daysAgo: number, invoiceNo: string, amount: number, note?: string];
+  interface Line {
+    code: string;
+    amount: number;
+    co?: string;
+    /** A typed % complete; left out, the page works it out from what has been invoiced. */
+    pct?: number;
+    inv?: Inv[];
+    notes?: string;
+  }
+  const budget = (p: string, lines: Line[]) =>
+    lines.forEach((l) =>
+      add(
+        'budget',
+        p,
+        {
+          costCode: l.code,
+          companyId: l.co ?? '',
+          originalBudget: l.amount,
+          percentComplete: l.pct ?? '',
+          invoices: (l.inv ?? []).map(([ago, invoiceNo, amount, note = '']) => ({ date: d(-ago), invoiceNo, amount, note })),
+          notes: l.notes ?? '',
+        },
+        { created: -120 },
+      ),
+    );
+
   budget(P1, [
-    ['01-0000 General Requirements', 412000],
-    ['01-5000 Temporary Facilities', 84000],
-    ['02-4100 Demolition', 195000],
-    ['04-2000 Unit Masonry', 64000],
-    ['06-1000 Rough Carpentry', 48000],
-    ['06-4000 Architectural Woodwork', 156000],
-    ['08-1100 Doors & Frames', 92000],
-    ['08-8000 Glazing', 138000],
-    ['09-2900 Gypsum Board', 428000],
-    ['09-6500 Resilient Flooring', 118000],
-    ['09-9100 Painting', 82000],
-    ['21-1000 Fire Suppression', 102000],
-    ['22-0000 Plumbing', 305000],
-    ['23-0000 HVAC', 760000],
-    ['26-0000 Electrical', 640000],
+    { code: '2050-01 Demolition', amount: 195000, co: 'co_demo' },
+    { code: '4200-01 Masonry', amount: 64000 },
+    { code: '8800-01 Glazing', amount: 138000, co: 'co_glass' },
+    { code: '9250-01 Drywall / Taping', amount: 428000, co: 'co_dry', pct: 30, notes: 'Level 1 board is hung and taped. Billing is running behind the work in place, so the % is typed.' },
+    { code: '9650-01 Resilient Flooring', amount: 118000 },
+    { code: '9900-01 Paint & Wallcover', amount: 82000, co: 'co_paint' },
+    { code: '10500-01 Millwork', amount: 156000 },
+    { code: '15300-01 Sprinkler', amount: 102000, co: 'co_fp' },
+    { code: '15400-01 Plumbing', amount: 305000, co: 'co_plumb' },
+    { code: '15500-01 HVAC', amount: 760000, co: 'co_mech' },
+    { code: '16000-01 Electrical', amount: 640000, co: 'co_elec' },
+    { code: '60-05 Bonds', amount: 38000, inv: [[118, 'SB-20417', 37850, 'Performance and payment bond premium']], pct: 100 },
+    {
+      code: '103-05 General Conditions',
+      amount: 124000,
+      inv: [
+        [92, '1024-GC-01', 11840, 'Trailer, toilets and floor protection, month 1'],
+        [61, '1024-GC-02', 12460, 'Month 2'],
+        [31, '1024-GC-03', 12110, 'Month 3'],
+        [4, '1024-GC-04', 13275, 'Month 4, with winter enclosure at the north entrance'],
+      ],
+    },
+    { code: '106-05 Permits', amount: 28000, inv: [[124, 'BP-100482177', 26450, 'Building permit fee']], pct: 100 },
+    {
+      code: '151-05 Temporary Utilities',
+      amount: 36000,
+      inv: [
+        [88, 'TU-0931', 2310, 'Temporary power, month 1'],
+        [58, 'TU-1004', 2480, 'Temporary power, month 2'],
+        [28, 'TU-1102', 3145, 'Temporary power and heat, month 3'],
+      ],
+    },
+    {
+      code: '156-02 Dumpsters',
+      amount: 14000,
+      co: 'co_rental',
+      inv: [
+        [108, 'D-48811', 1950, '30 yd pull, demolition'],
+        [101, 'D-48902', 1950, '30 yd pull, demolition'],
+        [94, 'D-49015', 1950, '30 yd pull, demolition'],
+        [80, 'D-49377', 1950, '30 yd pull'],
+        [52, 'D-50160', 1975, '20 yd pull'],
+        [33, 'D-50644', 1975, '20 yd pull'],
+        [17, 'D-51002', 1975, '20 yd pull, drywall scrap'],
+        [5, 'D-51290', 1975, '20 yd pull, drywall scrap'],
+      ],
+      notes: 'More pulls than estimated during demolition. Recover from the demolition sub or carry in contingency.',
+    },
+    { code: '171-05 Final Cleaning', amount: 18000 },
+    {
+      code: '300-10 Carpentry',
+      amount: 48000,
+      inv: [
+        [60, 'PR-1024-02', 9840, 'Own crew: blocking and temporary partitions'],
+        [30, 'PR-1024-03', 7260, 'Own crew: door frames and backing'],
+      ],
+    },
+    {
+      code: '500-05 Superintendent',
+      amount: 168000,
+      pct: 45,
+      inv: [
+        [90, 'PR-1024-01', 18650, 'Month 1'],
+        [60, 'PR-1024-02', 18650, 'Month 2'],
+        [30, 'PR-1024-03', 18650, 'Month 3'],
+        [2, 'PR-1024-04', 18650, 'Month 4'],
+      ],
+    },
+    {
+      code: '550-05 PM',
+      amount: 112000,
+      inv: [
+        [90, 'PR-1024-01', 11200, 'Month 1'],
+        [60, 'PR-1024-02', 11200, 'Month 2'],
+        [30, 'PR-1024-03', 11200, 'Month 3'],
+        [2, 'PR-1024-04', 11200, 'Month 4'],
+      ],
+    },
+    { code: '810-02 Metal Doors & Frames', amount: 92000, co: 'co_door' },
+    { code: '95000-05 Projected Profit', amount: 319000, notes: 'Projected profit 8.0% of the contract amount.' },
   ]);
   budget(P2, [
-    ['01-0000 General Requirements', 214000],
-    ['02-4100 Demolition', 42000],
-    ['03-3000 Cast-in-Place Concrete', 336000],
-    ['08-1100 Doors & Frames', 248000],
-    ['23-0000 HVAC', 290000],
-    ['26-0000 Electrical', 182000],
-    ['09-9100 Painting', 36000],
+    { code: '2050-01 Demolition', amount: 42000 },
+    { code: '3300-01 Concrete / Cast-in-Place', amount: 336000, co: 'co_demo', inv: [[21, 'RM-77140', 4860, 'Ready-mix for the bay 1 infill, bought direct']] },
+    { code: '5120-01 Structural Steel', amount: 96000, co: 'co_steel' },
+    { code: '8300-01 Overhead Doors', amount: 248000, co: 'co_door' },
+    { code: '9250-01 Drywall / Taping', amount: 64000 },
+    { code: '9650-01 Resilient Flooring', amount: 38000 },
+    { code: '9900-01 Paint & Wallcover', amount: 36000 },
+    { code: '15400-01 Plumbing', amount: 148000, co: 'co_plumb', inv: [[12, 'PP-2291', 21400, 'Trench drain bodies and underslab piping, progress billing 1']] },
+    { code: '15500-01 HVAC', amount: 290000, co: 'co_mech' },
+    { code: '16000-01 Electrical', amount: 182000, co: 'co_elec' },
+    { code: '60-05 Bonds', amount: 19000, inv: [[44, 'SB-20588', 18940, 'Performance and payment bond premium']], pct: 100 },
+    {
+      code: '103-05 General Conditions',
+      amount: 88000,
+      inv: [
+        [30, '1031-GC-01', 9620, 'Month 1'],
+        [3, '1031-GC-02', 8870, 'Month 2'],
+      ],
+    },
+    { code: '106-05 Permits', amount: 14000, inv: [[47, 'BP-100497302', 12180, 'Building permit fee']], pct: 100 },
+    {
+      code: '156-02 Dumpsters',
+      amount: 12000,
+      co: 'co_rental',
+      inv: [
+        [26, 'D-50811', 2150, 'Concrete pull, bay 1'],
+        [19, 'D-50930', 2150, 'Concrete pull, bay 1'],
+        [9, 'D-51188', 2150, 'Concrete pull, bay 2'],
+      ],
+    },
+    {
+      code: '500-05 Superintendent',
+      amount: 142000,
+      inv: [
+        [30, 'PR-1031-01', 17100, 'Month 1'],
+        [2, 'PR-1031-02', 17100, 'Month 2'],
+      ],
+    },
+    {
+      code: '550-05 PM',
+      amount: 74000,
+      inv: [
+        [30, 'PR-1031-01', 8900, 'Month 1'],
+        [2, 'PR-1031-02', 8900, 'Month 2'],
+      ],
+    },
+    { code: '95000-05 Projected Profit', amount: 111000, notes: 'Projected profit 5.7% of the contract amount.' },
   ]);
   budget(P3, [
-    ['01-0000 General Requirements', 58000],
-    ['07-5000 Membrane Roofing', 512000],
-    ['07-2100 Insulation', 68000],
-    ['23-0000 HVAC', 24000],
+    { code: '7200-01 Insulation & Fireproofing', amount: 68000, co: 'co_roof' },
+    { code: '7500-01 Roofing', amount: 512000, co: 'co_roof' },
+    { code: '15500-01 HVAC', amount: 24000, co: 'co_mech' },
+    { code: '60-05 Bonds', amount: 7600, inv: [[12, 'SB-20701', 7600, 'Performance and payment bond premium']] },
+    { code: '103-05 General Conditions', amount: 22000 },
+    { code: '106-05 Permits', amount: 6500 },
+    { code: '156-02 Dumpsters', amount: 9000, co: 'co_rental' },
+    { code: '500-05 Superintendent', amount: 36000 },
+    { code: '550-05 PM', amount: 18000, inv: [[6, 'PR-1037-01', 2700, 'Pre-construction: submittals and buyout']] },
+    { code: '95000-05 Projected Profit', amount: 56900, notes: 'Projected profit 7.5% of the contract amount.' },
   ]);
   budget(P4, [
-    ['01-0000 General Requirements', 61000],
-    ['22-0000 Plumbing', 172000],
-    ['23-0000 HVAC', 64000],
-    ['09-3000 Tiling', 88000],
-    ['10-2800 Toilet Accessories', 34000],
+    {
+      code: '9250-01 Drywall / Taping',
+      amount: 41000,
+      co: 'co_dry',
+      inv: [
+        [190, 'PD-3381', 22500, 'Framing and board'],
+        [120, 'PD-3470', 17300, 'Taping and ceilings'],
+      ],
+    },
+    {
+      code: '9300-01 Tile / Ceramic / Quarry / Marble',
+      amount: 88000,
+      pct: 100,
+      inv: [
+        [150, 'T-1187', 44000, 'Floor tile'],
+        [95, 'T-1240', 42400, 'Wall tile, final billing'],
+      ],
+      notes: 'Complete. Came in under budget.',
+    },
+    { code: '9900-01 Paint & Wallcover', amount: 18500, co: 'co_paint', inv: [[70, 'FP-0912', 17900, 'Painting complete']] },
+    { code: '15400-01 Plumbing', amount: 172000, co: 'co_plumb' },
+    { code: '15500-01 HVAC', amount: 64000, co: 'co_mech' },
+    {
+      code: '16000-01 Electrical',
+      amount: 38000,
+      co: 'co_elec',
+      inv: [
+        [160, 'BE-7719', 19000, 'Rough-in'],
+        [60, 'BE-7986', 17450, 'Devices, fixtures and final'],
+      ],
+    },
+    {
+      code: '103-05 General Conditions',
+      amount: 24000,
+      inv: [
+        [200, '1012-GC-01', 7900, 'Months 1 to 3'],
+        [110, '1012-GC-02', 8200, 'Months 4 to 6'],
+        [25, '1012-GC-03', 6950, 'Months 7 to 9'],
+      ],
+    },
+    { code: '171-05 Final Cleaning', amount: 4500, inv: [[18, 'CL-2206', 4850, 'Final clean, two visits']] },
+    {
+      code: '500-05 Superintendent',
+      amount: 46000,
+      pct: 95,
+      inv: [
+        [200, 'PR-1012-01', 15300, 'Months 1 to 3'],
+        [110, 'PR-1012-02', 15300, 'Months 4 to 6'],
+        [25, 'PR-1012-03', 13800, 'Months 7 to 9'],
+      ],
+    },
+    {
+      code: '550-05 PM',
+      amount: 21000,
+      inv: [
+        [200, 'PR-1012-01', 7000, 'Months 1 to 3'],
+        [110, 'PR-1012-02', 7000, 'Months 4 to 6'],
+        [25, 'PR-1012-03', 6300, 'Months 7 to 9'],
+      ],
+    },
+    { code: '1080-02 Toilet Accessories', amount: 34000, co: 'co_door', inv: [[85, 'MD-5521', 35150, 'Accessories and grab bars, with the added family restroom bars']] },
+    { code: '95000-05 Projected Profit', amount: 34000, notes: 'Projected profit 5.8% of the contract amount.' },
   ]);
 
   /* Schedule */

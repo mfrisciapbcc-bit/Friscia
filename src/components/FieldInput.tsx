@@ -1,9 +1,10 @@
 import { Plus, Trash2 } from 'lucide-react';
 import type { AppData, ToolRecord } from '../lib/types';
 import { companyById, projectContacts, projectRecords } from '../lib/store';
-import { COST_CODES, getTool, recordIdent, recordTitle, type Ctx, type FieldDef } from '../lib/tools';
+import { getTool, recordIdent, recordTitle, type Ctx, type FieldDef } from '../lib/tools';
 import { fmtMoney, fmtNumber } from '../lib/format';
 import { Button, cx } from './ui';
+import { CostCodeInput } from './CostCodeInput';
 
 function contactOptions(data: AppData, projectId: string | undefined, current: unknown) {
   const list = projectContacts(data, projectId);
@@ -137,18 +138,9 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
       );
     }
     case 'costCode': {
-      const budgetCodes = projectId ? projectRecords(ctx.data, 'budget', projectId).map((b) => String(b.costCode)) : [];
-      const codes = [...new Set([...budgetCodes, ...COST_CODES])].sort();
-      return (
-        <>
-          <input {...common} className={cls} list="cost-codes" value={String(v)} onChange={(e) => onChange(e.target.value)} placeholder="09-2900 Gypsum Board" />
-          <datalist id="cost-codes">
-            {codes.map((c) => (
-              <option key={c} value={c} />
-            ))}
-          </datalist>
-        </>
-      );
+      // Codes already on this project's budget are offered first, so the item lands on the right budget row.
+      const budgetCodes = projectId ? projectRecords(ctx.data, 'budget', projectId).map((b) => (typeof b.costCode === 'string' ? b.costCode : '')) : [];
+      return <CostCodeInput id={id} value={typeof v === 'string' ? v : String(v)} onChange={onChange} budgetCodes={budgetCodes} compact={compact} invalid={invalid} />;
     }
     case 'recordRef': {
       const refTool = getTool(field.refTool);
@@ -179,6 +171,11 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
   const total = field.rowTotal ? rows.reduce((s, r) => s + field.rowTotal!(r), 0) : null;
   const isMoney = cols.some((c) => c.type === 'currency');
   const fmtTotal = (n: number) => (isMoney ? fmtMoney(n, true) : fmtNumber(n));
+  /** The total under a summed column: dollars for a money column, a plain number otherwise. */
+  const columnTotal = (c: FieldDef) => {
+    const sum = rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0);
+    return c.type === 'currency' ? fmtMoney(sum, true) : fmtNumber(sum);
+  };
 
   return (
     <div id={id} className="rounded-md border border-line-strong">
@@ -203,7 +200,7 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
                     key={c.key}
                     className={cx(
                       'p-1.5!',
-                      c.type === 'text' || c.type === 'costCode' ? 'min-w-[180px]' : c.type === 'number' ? 'w-24 min-w-[84px]' : 'min-w-[130px]',
+                      c.type === 'costCode' ? 'min-w-[250px]' : c.type === 'text' ? 'min-w-[180px]' : c.type === 'number' ? 'w-24 min-w-[84px]' : 'min-w-[130px]',
                     )}
                   >
                     <FieldInput field={c} value={row[c.key]} onChange={(v) => set(i, c.key, v)} ctx={ctx} projectId={projectId} id={`${id}-${i}-${c.key}`} compact />
@@ -223,7 +220,7 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
               <tr>
                 {cols.map((c, i) => (
                   <td key={c.key} className={cx(field.sumColumns?.includes(c.key) && 'num')}>
-                    {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? fmtNumber(rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0)) : ''}
+                    {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? columnTotal(c) : ''}
                   </td>
                 ))}
                 {total !== null && <td className="num">{fmtTotal(total)}</td>}

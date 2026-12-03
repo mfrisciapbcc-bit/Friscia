@@ -1,142 +1,115 @@
-import { useMemo } from 'react';
-import { useNavigate } from 'react-router';
+import { useCallback, useMemo, useState } from 'react';
 import { Download, Plus, Wallet } from 'lucide-react';
 import { useProjectRoute } from '../lib/hooks';
-import { projectRecords } from '../lib/store';
-import { changeOrderTotal, tableRows } from '../lib/tools';
-import type { AppData, Project } from '../lib/types';
 import { fmtMoney, todayISO } from '../lib/format';
-import { downloadText, toCSV } from '../lib/csv';
-import { Button, EmptyState, PageHeader, Panel, Stat, cx } from '../components/ui';
+import { downloadText } from '../lib/csv';
+import type { ToolRecord } from '../lib/types';
+import { tableRows } from '../lib/tools';
+import { Button, EmptyState, PageHeader, Panel, Stat, Toast } from '../components/ui';
+import { computeBudget, roundPercent, type BudgetInvoice, type BudgetRow } from '../components/budget/compute';
+import { BudgetTable } from '../components/budget/BudgetTable';
+import { CreateLineDialog, InvoiceDialog, PercentDialog, type NewInvoice, type NewLine } from '../components/budget/BudgetDialogs';
+import { budgetCsv } from '../components/budget/exportCsv';
+import type { RowActions } from '../components/budget/BudgetRowDetail';
 import { NotFound } from './NotFound';
 
-const num = (v: unknown) => Number(v) || 0;
-const PENDING_CO = ['Draft', 'Pending Pricing', 'Submitted'];
+// The roll-up itself lives in components/budget/compute.ts; it is re-exported here because
+// the project home page (and anything else that wants budget figures) imports it from this page.
+export { computeBudget } from '../components/budget/compute';
+export type { BudgetChange, BudgetCommitment, BudgetFigures, BudgetGroup, BudgetInvoice, BudgetRow, BudgetSummary, BudgetTotals } from '../components/budget/compute';
 
-export interface BudgetRow {
-  code: string;
-  lineId?: string;
-  original: number;
-  approved: number;
-  pending: number;
-  revised: number;
-  committed: number;
-  pendingCommit: number;
-  projected: number;
-  variance: number;
-}
+type Dialog = { kind: 'invoice' | 'percent' | 'create'; code: string } | null;
 
-export interface BudgetSummary {
-  rows: BudgetRow[];
-  totals: Omit<BudgetRow, 'code' | 'lineId'>;
-  contract: { original: number; approved: number; pending: number; revised: number };
-}
-
-export function computeBudget(data: AppData, project: Project): BudgetSummary {
-  const map = new Map<string, BudgetRow>();
-  const row = (code: string) => {
-    const key = code || '(no cost code)';
-    let r = map.get(key);
-    if (!r) {
-      r = { code: key, original: 0, approved: 0, pending: 0, revised: 0, committed: 0, pendingCommit: 0, projected: 0, variance: 0 };
-      map.set(key, r);
-    }
-    return r;
-  };
-
-  for (const b of projectRecords(data, 'budget', project.id)) {
-    const r = row(String(b.costCode ?? ''));
-    r.original += num(b.originalBudget);
-    r.lineId = b.id;
-  }
-
-  const cos = projectRecords(data, 'changeOrders', project.id);
-  const contract = { original: project.contractValue || 0, approved: 0, pending: 0, revised: 0 };
-  for (const co of cos.filter((x) => x.contract !== 'Commitment')) {
-    const markup = 1 + num(co.markupPct) / 100;
-    const approved = co.status === 'Approved';
-    const pending = PENDING_CO.includes(String(co.status));
-    if (approved) contract.approved += changeOrderTotal(co);
-    if (pending) contract.pending += changeOrderTotal(co);
-    for (const line of tableRows(co, 'lineItems')) {
-      const amt = num(line.qty) * num(line.unitCost) * markup;
-      if (approved) row(String(line.costCode ?? '')).approved += amt;
-      if (pending) row(String(line.costCode ?? '')).pending += amt;
-    }
-  }
-  contract.revised = contract.original + contract.approved;
-
-  for (const sc of projectRecords(data, 'commitments', project.id)) {
-    const r = row(String(sc.costCode ?? ''));
-    const scCos = cos.filter((co) => co.contract === 'Commitment' && co.commitmentId === sc.id);
-    const approvedCos = scCos.filter((co) => co.status === 'Approved').reduce((s, co) => s + changeOrderTotal(co), 0);
-    const pendingCos = scCos.filter((co) => PENDING_CO.includes(String(co.status))).reduce((s, co) => s + changeOrderTotal(co), 0);
-    if (sc.status === 'Executed' || sc.status === 'Complete') {
-      r.committed += num(sc.originalValue) + approvedCos;
-      r.pendingCommit += pendingCos;
-    } else if (sc.status === 'Out for Signature') {
-      r.pendingCommit += num(sc.originalValue);
-    }
-  }
-
-  const rows = [...map.values()].sort((a, b) => a.code.localeCompare(b.code));
-  for (const r of rows) {
-    r.revised = r.original + r.approved;
-    const exposure = r.committed + r.pendingCommit;
-    // Codes with buyout use committed + pending commitments; unbought codes are assumed to land on budget.
-    r.projected = exposure > 0 ? Math.max(exposure, r.committed) : r.revised;
-    r.variance = r.revised - r.projected;
-  }
-  const totals = rows.reduce(
-    (t, r) => {
-      t.original += r.original;
-      t.approved += r.approved;
-      t.pending += r.pending;
-      t.revised += r.revised;
-      t.committed += r.committed;
-      t.pendingCommit += r.pendingCommit;
-      t.projected += r.projected;
-      t.variance += r.variance;
-      return t;
-    },
-    { original: 0, approved: 0, pending: 0, revised: 0, committed: 0, pendingCommit: 0, projected: 0, variance: 0 },
-  );
-  return { rows, totals, contract };
-}
-
-const COLS: { key: keyof Omit<BudgetRow, 'code' | 'lineId'>; label: string }[] = [
-  { key: 'original', label: 'Original budget' },
-  { key: 'approved', label: 'Approved COs' },
-  { key: 'revised', label: 'Revised budget' },
-  { key: 'pending', label: 'Pending COs' },
-  { key: 'committed', label: 'Committed' },
-  { key: 'pendingCommit', label: 'Pending commit.' },
-  { key: 'projected', label: 'Projected cost' },
-  { key: 'variance', label: 'Over / under' },
+const NOTES: { term: string; text: string }[] = [
+  { term: 'Revised budget', text: 'Original budget plus approved change orders on the prime contract. Each change-order line goes to its own cost code, with the markup.' },
+  { term: 'Committed', text: 'Signed subcontracts and purchase orders under the cost code, plus their approved change orders.' },
+  { term: 'Pending', text: 'The small grey figures: change orders not approved yet, and commitments out for signature or with change orders still open. They are not in the budget or the committed figure.' },
+  {
+    term: 'Invoiced',
+    text: 'Invoices logged on the budget line plus the billed to date on commitments under the same cost code. Open a row to see each one. Record a sub’s billing in one place only, on the commitment or on the budget line, so it is not counted twice.',
+  },
+  {
+    term: '% complete',
+    text: 'The % typed on the budget line (marked with a pencil). When none is typed, invoiced divided by revised budget. Red means over 100%, or more invoiced than budgeted. Subtotals and the total weigh every cost code by its money and leave profit out.',
+  },
+  { term: 'Remaining', text: 'Revised budget minus invoiced.' },
+  {
+    term: 'Projected cost',
+    text: 'Where a cost code is bought out: committed plus pending commitments. Where it is not: the revised budget. It is never less than what has already been invoiced. Profit is not a cost, so it has none. Commitments with no cost code are counted against the budget of cost codes that have nothing committed yet.',
+  },
+  { term: 'Over / under', text: 'Revised budget minus projected cost. Green with a plus is money left; red is over budget.' },
 ];
 
-function Money({ v, signed }: { v: number; signed?: boolean }) {
-  if (!v) return <span className="text-muted">—</span>;
-  return <span className={cx(v < 0 && 'text-danger', signed && v > 0 && 'text-ok')}>{signed && v > 0 ? '+' : ''}{fmtMoney(v)}</span>;
-}
-
 export function BudgetPage() {
-  const { project, data } = useProjectRoute();
-  const navigate = useNavigate();
+  const { project, data, createRecord, updateRecord, addComment } = useProjectRoute();
   const summary = useMemo(() => (project ? computeBudget(data, project) : null), [data, project]);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [dialog, setDialog] = useState<Dialog>(null);
+  const [toast, setToast] = useState('');
+  const closeDialog = useCallback(() => setDialog(null), []);
+  const clearToast = useCallback(() => setToast(''), []);
+  const toggle = useCallback((code: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(code)) next.add(code);
+      return next;
+    });
+  }, []);
+
   if (!project || !summary) return <NotFound />;
   const { rows, totals, contract } = summary;
-  const margin = contract.revised - totals.projected;
+  const margin = summary.projectedMargin;
+  const share = (v: number) => (totals.costBudget > 0 ? `${Math.round((v / totals.costBudget) * 100)}% of revised budget` : undefined);
+  const line = (id: string | undefined): ToolRecord | undefined => (data.records.budget ?? []).find((b) => b.id === id);
+  const dialogRow = (kind: NonNullable<Dialog>['kind']) => (dialog?.kind === kind ? (rows.find((r) => r.code === dialog.code) ?? null) : null);
 
-  const exportCsv = () => {
-    downloadText(
-      `${project.number}-budget-${todayISO()}.csv`,
-      toCSV(
-        ['Cost code', ...COLS.map((c) => c.label)],
-        [...rows.map((r) => [r.code, ...COLS.map((c) => r[c.key].toFixed(2))]), ['Total', ...COLS.map((c) => totals[c.key].toFixed(2))]],
-      ),
-    );
+  const saveInvoice = (row: BudgetRow, inv: NewInvoice) => {
+    const target = line(row.lineId);
+    if (!target) return;
+    updateRecord('budget', target.id, { invoices: [...tableRows(target, 'invoices'), inv] });
+    addComment('budget', target.id, `Logged invoice${inv.invoiceNo ? ` ${inv.invoiceNo}` : ''} for ${fmtMoney(inv.amount, true)}`, 'event');
+    setExpanded((prev) => new Set(prev).add(row.code));
+    setDialog(null);
+    setToast(`Invoice added to ${row.code}`);
   };
+
+  const removeInvoice = (row: BudgetRow, inv: BudgetInvoice) => {
+    const target = line(inv.lineId);
+    if (!target) return;
+    updateRecord('budget', target.id, { invoices: tableRows(target, 'invoices').filter((_, i) => i !== inv.index) });
+    addComment('budget', target.id, `Removed invoice${inv.invoiceNo ? ` ${inv.invoiceNo}` : ''} for ${fmtMoney(inv.amount, true)}`, 'event');
+    setToast(`Invoice removed from ${row.code}`);
+  };
+
+  const savePercent = (row: BudgetRow, pct: number | null) => {
+    // A cost code is normally one budget line; if it is on several, they all carry the same typed %.
+    for (const id of row.lineIds) updateRecord('budget', id, { percentComplete: pct ?? '' });
+    if (row.lineId && (pct !== null || row.percentTyped !== null)) {
+      addComment('budget', row.lineId, pct === null ? 'Cleared the typed % complete' : `Set % complete to ${roundPercent(pct)}%`, 'event');
+    }
+    setDialog(null);
+    setToast(pct === null ? `${row.code} now uses invoices for % complete` : `${row.code} set to ${roundPercent(pct)}% complete`);
+  };
+
+  const createLine = (row: BudgetRow, values: NewLine) => {
+    createRecord('budget', project.id, { costCode: row.code, companyId: values.companyId, originalBudget: values.originalBudget, percentComplete: '', invoices: [], notes: '' });
+    setDialog(null);
+    setToast(`Budget line created for ${row.code}`);
+  };
+
+  const actions: RowActions = {
+    addInvoice: (row) => setDialog({ kind: 'invoice', code: row.code }),
+    removeInvoice,
+    setPercent: (row) => setDialog({ kind: 'percent', code: row.code }),
+    clearPercent: (row) => savePercent(row, null),
+    createLine: (row) => setDialog({ kind: 'create', code: row.code }),
+  };
+
+  const invoiceRow = dialogRow('invoice');
+  const percentRow = dialogRow('percent');
+  const createRow = dialogRow('create');
+  const companies = [...data.companies].sort((a, b) => a.name.localeCompare(b.name));
+  const allOpen = rows.length > 0 && rows.every((r) => expanded.has(r.code));
 
   return (
     <div>
@@ -144,10 +117,10 @@ export function BudgetPage() {
         eyebrow={`${project.number} · ${project.name}`}
         icon={<Wallet size={28} />}
         title="Budget"
-        meta={<span>Original budget by cost code against approved change orders, commitments and projected cost.</span>}
+        meta={<span>Budget by cost code against change orders, commitments, invoices and projected cost.</span>}
         actions={
           <>
-            <Button icon={<Download size={16} />} onClick={exportCsv} disabled={!rows.length}>
+            <Button icon={<Download size={16} />} onClick={() => downloadText(`${project.number}-budget-${todayISO()}.csv`, budgetCsv(project, summary))} disabled={!rows.length}>
               Export CSV
             </Button>
             <Button variant="primary" icon={<Plus size={17} />} to={`/p/${project.id}/budget/new`}>
@@ -157,64 +130,58 @@ export function BudgetPage() {
         }
       />
 
-      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+      <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-3 2xl:grid-cols-6" data-budget-tiles>
         <Stat label="Revised contract" value={fmtMoney(contract.revised)} sub={<>{fmtMoney(contract.approved)} approved COs</>} />
         <Stat label="Pending prime COs" value={fmtMoney(contract.pending)} sub="Not yet in contract" to={`/p/${project.id}/changeOrders`} />
-        <Stat label="Revised budget" value={fmtMoney(totals.revised)} sub={<>{fmtMoney(totals.original)} original</>} />
-        <Stat label="Committed" value={fmtMoney(totals.committed)} sub={totals.revised ? `${Math.round((totals.committed / totals.revised) * 100)}% of revised budget` : undefined} to={`/p/${project.id}/commitments`} />
+        <Stat
+          label="Revised budget"
+          value={fmtMoney(totals.costBudget)}
+          sub={totals.profitBudget ? <>Before {fmtMoney(totals.profitBudget)} profit</> : <>{fmtMoney(totals.original)} original</>}
+        />
+        <Stat label="Committed" value={fmtMoney(totals.committed)} sub={share(totals.committed)} to={`/p/${project.id}/commitments`} />
+        <Stat label="Invoiced to date" value={fmtMoney(totals.invoiced)} sub={share(totals.invoiced)} tone={totals.costBudget > 0 && totals.invoiced > totals.costBudget ? 'danger' : undefined} />
         <Stat label="Projected margin" value={fmtMoney(margin)} tone={margin < 0 ? 'danger' : 'ok'} sub={contract.revised ? `${((margin / contract.revised) * 100).toFixed(1)}% of revised contract` : undefined} />
       </div>
 
-      <Panel bodyClass="p-0" title="Cost codes">
+      <Panel
+        bodyClass="p-0"
+        title="Cost codes"
+        actions={
+          rows.length > 0 && (
+            <Button size="sm" variant="ghost" onClick={() => setExpanded(allOpen ? new Set() : new Set(rows.map((r) => r.code)))}>
+              {allOpen ? 'Close all rows' : 'Open all rows'}
+            </Button>
+          )
+        }
+      >
         {rows.length ? (
-          <div className="overflow-x-auto">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Cost code</th>
-                  {COLS.map((c) => (
-                    <th key={c.key} className="num">
-                      {c.label}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.code} className={cx(r.lineId && 'clickable')} onClick={() => r.lineId && navigate(`/p/${project.id}/budget/${r.lineId}`)}>
-                    <td className="min-w-[220px] font-medium">
-                      {r.code}
-                      {!r.lineId && <span className="ml-2 text-[12.5px] font-semibold text-danger">Unbudgeted</span>}
-                    </td>
-                    {COLS.map((c) => (
-                      <td key={c.key} className={cx('num', c.key === 'revised' && 'font-semibold')}>
-                        <Money v={r[c.key]} signed={c.key === 'variance'} />
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr>
-                  <td>Total</td>
-                  {COLS.map((c) => (
-                    <td key={c.key} className="num">
-                      <Money v={totals[c.key]} signed={c.key === 'variance'} />
-                    </td>
-                  ))}
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+          <>
+            <p className="border-b border-line px-4 py-2 text-[13px] text-muted">Open a row to see where its figures come from, add an invoice or set its % complete.</p>
+            <BudgetTable summary={summary} projectId={project.id} expanded={expanded} onToggle={toggle} actions={actions} />
+          </>
         ) : (
           <EmptyState icon={<Wallet size={22} />} title="No budget yet" action={<Button variant="primary" to={`/p/${project.id}/budget/new`}>Add the first cost code</Button>}>
-            Enter the original budget by cost code. Change orders and commitments roll up here automatically.
+            Enter the original budget by cost code. Change orders, commitments and invoices roll up here automatically.
           </EmptyState>
         )}
       </Panel>
-      <p className="mt-3 max-w-[80ch] text-[13px] text-muted">
-        Projected cost is committed cost plus pending commitments and pending subcontract change orders where a code has been bought out; codes without a commitment are assumed to land on their revised budget. Positive over/under is savings.
-      </p>
+
+      <section className="mt-4" aria-label="How these figures are worked out" data-budget-notes>
+        <h2 className="mb-2 text-[15px] font-bold text-ink-2">How these figures are worked out</h2>
+        <dl className="max-w-[1100px] text-[13px] leading-snug text-muted md:columns-2 md:gap-x-8">
+          {NOTES.map((n) => (
+            <div key={n.term} className="mb-2 break-inside-avoid">
+              <dt className="inline font-semibold text-ink-2">{n.term}. </dt>
+              <dd className="inline">{n.text}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <InvoiceDialog row={invoiceRow} onClose={closeDialog} onSave={(inv) => invoiceRow && saveInvoice(invoiceRow, inv)} />
+      <PercentDialog row={percentRow} onClose={closeDialog} onSave={(pct) => percentRow && savePercent(percentRow, pct)} />
+      <CreateLineDialog row={createRow} companies={companies} onClose={closeDialog} onSave={(values) => createRow && createLine(createRow, values)} />
+      {toast && <Toast message={toast} onDone={clearToast} />}
     </div>
   );
 }

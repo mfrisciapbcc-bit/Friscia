@@ -66,7 +66,7 @@ function ReadOnlyTable({ field, rows, ctxData }: { field: FieldDef; rows: Record
             <tr>
               {cols.map((c, i) => (
                 <td key={c.key} className={cx(field.sumColumns?.includes(c.key) && 'num')}>
-                  {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? fmtNumber(rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0)) : ''}
+                  {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? (c.type === 'currency' ? (n: number) => fmtMoney(n, true) : fmtNumber)(rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0)) : ''}
                 </td>
               ))}
               {field.rowTotal && <td className="num">{fmt(rows.reduce((s, r) => s + field.rowTotal!(r), 0))}</td>}
