@@ -85,7 +85,7 @@ A link someone opened but didn't use is forgotten by their browser after an hour
 
 To **remove someone**, click **Remove** next to their email on the Team page. They lose access right away, and if an invite link is on, the database resets it in the same step so they can't use the old one to come back. Copy the new link for anyone who still needs to join. You can also delete their login in Supabase under **Authentication** → **Users**.
 
-If you set up your database before invite links existed, run the latest `supabase/schema.sql` in the Supabase SQL Editor once more. Paste it exactly as it is, with nothing to edit this time: it keeps all your data and your admins.
+If you set up your database before invite links existed, run the latest `supabase/schema.sql` in the Supabase SQL Editor once more. Paste it exactly as it is, with nothing to edit this time: it keeps all your data and your admins. (One exception: an admin spot you gave to an email that never created an account goes back to regular access. Make them an admin again from the Team page once they've signed up.)
 
 If someone **forgets their password**, go to Supabase → **Authentication** → **Users**, find them, open the **⋯** menu and delete the user. Then have them click **Create an account** again with the same email, right away. Their RFIs, logs and comments stay, because the work isn't tied to the login itself. Signed-in users can change their own password in **Settings**.
 

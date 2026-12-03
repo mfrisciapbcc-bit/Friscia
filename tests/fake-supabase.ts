@@ -106,6 +106,7 @@ class Query {
       if (!isAdmin()) return this.op === 'upsert' ? rls() : ok([]);
       const match = (m: Db['members'][number]) => this.filters.every((f) => f(m as unknown as Row));
       const otherAdmin = (email: string) => db.members.some((m) => m.role === 'admin' && m.email !== email);
+      let touched: unknown[] | null = null;
       if (this.op === 'upsert') {
         for (const r of this.rows) {
           const existing = db.members.find((x) => x.email === String(r.email));
@@ -117,7 +118,8 @@ class Query {
           db.members = [...db.members.filter((x) => x.email !== m.email), m];
         }
       } else if (this.op === 'update') {
-        for (const m of db.members.filter(match)) {
+        touched = db.members.filter(match);
+        for (const m of touched as Db['members']) {
           const role = String(this.patch.role ?? m.role);
           if (role === 'admin' && !db.users[m.email]) return guardError(NEEDS_ACCOUNT);
           if (m.role === 'admin' && role !== 'admin' && !otherAdmin(m.email)) return guardError(NEEDS_ADMIN);
@@ -129,9 +131,10 @@ class Query {
         db.members = db.members.filter((m) => !gone.includes(m));
         // Mirrors invite_reset_on_removal: every removal resets a live invite link.
         if (gone.length && db.invite?.code) db.invite = { code: hex(), set_at: new Date().toISOString(), set_by: me || 'removal' };
+        touched = gone;
       }
       save(db);
-      return ok(null);
+      return ok(touched);
     }
     if (!ENTITY.includes(this.table)) return { data: null, error: { message: `relation "${this.table}" does not exist` } };
     const list = db.tables[this.table]!;
@@ -259,9 +262,15 @@ const fileDelete = (path: string) => fileTx('readwrite', (s) => s.delete(path));
 
 type AuthCb = (event: string, session: unknown) => void;
 const authListeners = new Set<AuthCb>();
+/** A stable made-up account id per email, shaped like the real ones (a UUID). */
+function fakeUserId(email: string): string {
+  let h = 0;
+  for (let i = 0; i < email.length; i++) h = (Math.imul(h, 31) + email.charCodeAt(i)) | 0;
+  return `00000000-0000-4000-8000-${(h >>> 0).toString(16).padStart(12, '0')}`;
+}
 function setSession(email: string | null, event: string) {
   const fullName = email ? load().names?.[email] : undefined;
-  const session = email ? { access_token: 'fake', user: { email, user_metadata: fullName ? { full_name: fullName } : {} } } : null;
+  const session = email ? { access_token: 'fake', user: { id: fakeUserId(email), email, user_metadata: fullName ? { full_name: fullName } : {} } } : null;
   if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   else sessionStorage.removeItem(SESSION_KEY);
   setTimeout(() => authListeners.forEach((cb) => cb(event, session)), 0);

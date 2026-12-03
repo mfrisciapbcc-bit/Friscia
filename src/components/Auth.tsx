@@ -60,6 +60,9 @@ function SignIn({ invited }: { invited: boolean }) {
       if (password.length < 8) return setError('Use at least 8 characters for your password.');
       if (password !== confirm) return setError("The two passwords don't match.");
     }
+    // The invite is only remembered for an hour. If this page sat open longer, say so now
+    // rather than creating an account that then isn't on the team.
+    if (invited && !pendingInvite()) return setError('This invite page has been open for more than an hour. Open the invite link again, then create your account.');
     setBusy(true);
     try {
       if (mode === 'in') {
@@ -297,7 +300,7 @@ export function AuthGate({ children }: { children: (team: TeamInfo | undefined) 
       </Screen>
     );
   }
-  return <>{children({ email, name, isAdmin, signOut })}</>;
+  return <>{children({ email, accountId: session?.user.id, name, isAdmin, signOut })}</>;
 }
 
 export function Spinner({ className }: { className?: string }) {

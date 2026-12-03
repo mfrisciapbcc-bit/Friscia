@@ -226,12 +226,18 @@ export function Team() {
   const remove = async (m: Member) => {
     setError('');
     setNotice('');
+    const before = invite?.code ?? '';
     try {
       await removeMember(m.email);
       // The database resets the invite link in the same step as the removal. Fetch the new one.
-      const now = await loadInvite();
+      let now = await loadInvite();
+      if (now?.code && before && now.code === before) {
+        // An older database that doesn't reset the link by itself: do it from here.
+        await setInvite(newInviteCode());
+        now = await loadInvite();
+      }
       setNotice(
-        now?.code
+        now?.code && now.code !== before
           ? `Removed ${m.email}. The invite link was reset so the old one can't be used to get back in. Copy the new link above for anyone who still needs to join.`
           : `Removed ${m.email}.`,
       );

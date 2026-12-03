@@ -48,6 +48,8 @@ export function validateImport(json: unknown): AppData {
 
 export interface TeamInfo {
   email: string;
+  /** The sign-in account's own id (not shown anywhere; used to give the person one fixed directory entry). */
+  accountId?: string;
   /** The name the person gave when they created their account ('' for older accounts). */
   name: string;
   isAdmin: boolean;
@@ -182,7 +184,21 @@ export function mergeIntoExisting(incoming: AppData, existing: AppData): AppData
   };
 }
 
-let demoCompanyIds: Set<string> | null = null;
+let seedNames: { companies: Map<string, string>; contacts: Map<string, string> } | null = null;
+function seedRows() {
+  if (!seedNames) {
+    const s = buildSeedData();
+    seedNames = { companies: new Map(s.companies.map((c) => [c.id, normName(c.name)])), contacts: new Map(s.contacts.map((c) => [c.id, normName(c.name)])) };
+  }
+  return seedNames;
+}
+/**
+ * A practice (demo) company or person is one that still has both its demo id and its
+ * demo name. Once renamed it is the team's own: for example the "you and your company"
+ * entries kept by Clear all data in the single-user version and then imported here.
+ */
+export const isDemoCompany = (c: Company): boolean => seedRows().companies.get(c.id) === normName(c.name);
+export const isDemoContact = (c: Contact): boolean => seedRows().contacts.get(c.id) === normName(c.name);
 
 /**
  * The company new team members are filed under: the one named in Settings,
@@ -190,8 +206,7 @@ let demoCompanyIds: Set<string> | null = null;
  * (demo) companies, and never a guess between several candidates.
  */
 export function homeCompany(d: AppData): Company | undefined {
-  demoCompanyIds ??= new Set(buildSeedData().companies.map((c) => c.id));
-  const real = d.companies.filter((c) => !demoCompanyIds!.has(c.id));
+  const real = d.companies.filter((c) => !isDemoCompany(c));
   const named = normName(d.settings.companyName);
   const byName = named ? real.filter((c) => normName(c.name) === named) : [];
   if (byName.length) return byName[0];
@@ -199,9 +214,24 @@ export function homeCompany(d: AppData): Company | undefined {
   return contractors.length === 1 ? contractors[0] : undefined;
 }
 
-/** Directory id for a person created from their sign-in: a pure function of the email, so it can't be created twice. */
-export function selfContactId(email: string): string {
-  return 'ct_self_' + Array.from(new TextEncoder().encode(email), (b) => b.toString(16).padStart(2, '0')).join('');
+/**
+ * Directory id for a person created from their sign-in. It is always the same for the
+ * same account, so a second tab or device can't create a double, and it never contains
+ * the email itself (row ids can be seen by people outside the team when a row is deleted).
+ */
+export function selfContactId(email: string, accountId?: string): string {
+  if (accountId && /^[A-Za-z0-9-]{8,64}$/.test(accountId)) return `ct_self_${accountId}`;
+  // No account id to hand: a one-way fingerprint of the email.
+  let h1 = 0xdeadbeef ^ email.length;
+  let h2 = 0x41c6ce57 ^ email.length;
+  for (let i = 0; i < email.length; i++) {
+    const ch = email.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 'ct_self_' + (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
 }
 
 /**
@@ -209,7 +239,7 @@ export function selfContactId(email: string): string {
  * create them under the home company, attach them to their existing entry
  * there (same name, no email on record), or nothing when it isn't clear-cut.
  */
-export function planSelfLink(d: AppData, email: string, rawName: string): { kind: 'create' | 'attach'; contact: Contact } | null {
+export function planSelfLink(d: AppData, email: string, rawName: string, accountId?: string): { kind: 'create' | 'attach'; contact: Contact } | null {
   const name = rawName.trim();
   if (!email || !name) return null; // older account with no name on file: the "link yourself" bar covers it
   if (d.contacts.some((c) => normEmail(c.email) === email)) return null; // already linked
@@ -218,7 +248,7 @@ export function planSelfLink(d: AppData, email: string, rawName: string): { kind
   // A same-name person at another firm is a different person: only look inside the home company.
   const sameName = d.contacts.filter((c) => c.companyId === home.id && normName(c.name) === normName(name));
   if (sameName.length === 0) {
-    return { kind: 'create', contact: { id: selfContactId(email), companyId: home.id, name, title: '', email, phone: '', projectIds: d.projects.map((p) => p.id) } };
+    return { kind: 'create', contact: { id: selfContactId(email, accountId), companyId: home.id, name, title: '', email, phone: '', projectIds: d.projects.map((p) => p.id) } };
   }
   if (sameName.length === 1 && !normEmail(sameName[0]!.email)) {
     // Already listed (for example from job files) with no email on record: this is them.
@@ -332,12 +362,12 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   afterLoad.current = (fresh) => {
     const t = teamRef.current;
     if (!t || importing.current || selfLinkTried.current) return;
-    const plan = planSelfLink(fresh, t.email, t.name);
+    const plan = planSelfLink(fresh, t.email, t.name, t.accountId);
     if (!plan) return;
     selfLinkTried.current = true;
     const { contact } = plan;
     if (plan.kind === 'create') {
-      // The id comes from the email, so a second tab or device writes the same entry, not a double.
+      // The id is fixed for this account, so a second tab or device writes the same entry, not a double.
       setData((d) => (d.contacts.some((c) => c.id === contact.id) ? d : { ...d, contacts: [...d.contacts, contact] }));
       push(() => remote.insertRowsIfAbsent('contacts', [contact]));
     } else {
@@ -518,13 +548,14 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
         if (!team) return;
         const s = buildSeedData();
         const demoProjects = new Set(s.projects.map((p) => p.id));
-        const demoContacts = new Set(s.contacts.map((c) => c.id));
+        // Only people and companies that are still the practice ones: a renamed one is the team's own.
+        const demoContacts = new Set(data.contacts.filter(isDemoContact).map((c) => c.id));
         const keepers = data.contacts.filter((c) => !demoContacts.has(c.id) && c.projectIds.some((p) => demoProjects.has(p))).map((c) => ({ ...c, projectIds: c.projectIds.filter((p) => !demoProjects.has(p)) }));
         await remote.deleteRows('projects', [...demoProjects]);
         await remote.deleteRows('contacts', [...demoContacts]);
         // Keep a demo company if someone real now works for it.
         const stillUsed = new Set(data.contacts.filter((c) => !demoContacts.has(c.id)).map((c) => c.companyId));
-        await remote.deleteRows('companies', s.companies.map((c) => c.id).filter((id) => !stillUsed.has(id)));
+        await remote.deleteRows('companies', data.companies.filter(isDemoCompany).map((c) => c.id).filter((id) => !stillUsed.has(id)));
         await remote.upsertRows('contacts', keepers);
         await refresh();
       },

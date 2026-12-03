@@ -151,6 +151,8 @@ begin
   end if;
   if tg_op in ('UPDATE', 'DELETE') and old.role = 'admin'
      and (tg_op = 'DELETE' or new.role <> 'admin' or new.email <> old.email) then
+    -- One at a time: two admins removing each other at the same instant can't both get through.
+    perform pg_advisory_xact_lock(hashtext('public.members:last-admin'));
     if not exists (select 1 from public.members m where m.role = 'admin' and m.email <> old.email) then
       raise exception 'The team needs at least one admin. Make someone else an admin first.'
         using errcode = '23514';
@@ -386,7 +388,8 @@ end $$;
 -- >>> FIRST TIME ONLY: change you@yourcompany.com on the "v_email" line below
 -- >>> to the email you will sign in with, then run the file.
 -- Running the file again later (after an app update)? Leave this as it is:
--- the placeholder is never added to the team, and your admins are untouched.
+-- the placeholder is never added to the team, and every admin who has an
+-- account keeps their admin rights.
 
 do $$
 declare
@@ -397,11 +400,24 @@ begin
     if not exists (select 1 from public.members m where m.role = 'admin' and m.email <> v_placeholder) then
       raise exception 'Step 7: replace you@yourcompany.com with the email you will sign in with, then run the file again.';
     end if;
-    -- An earlier, unedited run may have added the placeholder as an admin. Remove it.
-    delete from public.members m where m.email = v_placeholder;
   else
     insert into public.members (email, role, added_by)
     values (v_email, 'admin', 'setup')
     on conflict (email) do update set role = 'admin';
   end if;
+
+  -- Tidy-up, on every run:
+  -- An earlier, unedited run may have added the placeholder as an admin. Remove it.
+  delete from public.members m where m.email = v_placeholder;
+  -- Earlier versions let an admin spot be given to an email before that person had
+  -- an account. Once the team has an admin with a real account, any such waiting
+  -- spot goes back to regular access (make them an admin again from the Team page
+  -- after they sign up), so it can't be claimed by whoever registers that email first.
+  update public.members m
+     set role = 'member'
+   where m.role = 'admin'
+     and m.email <> v_email
+     and coalesce(m.added_by, '') <> 'setup'
+     and not exists (select 1 from auth.users u where lower(u.email) = m.email)
+     and exists (select 1 from public.members o join auth.users u on lower(u.email) = o.email where o.role = 'admin');
 end $$;

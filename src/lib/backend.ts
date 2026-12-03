@@ -194,17 +194,22 @@ export async function addMember(email: string, addedBy: string) {
   check(await sb().from('members').upsert({ email: email.trim().toLowerCase(), role: 'member', added_by: addedBy }, { onConflict: 'email', ignoreDuplicates: true }));
 }
 
+/** The database accepted the request but changed no one: they were already removed, or your own access changed. */
+const NOTHING_CHANGED = 'Nothing was changed. The team list may be out of date: reload the page and try again.';
+
 /**
  * Give or take away admin rights. The database refuses to make someone an
  * admin before they have created their account, and to demote the last admin.
  */
 export async function setMemberRole(email: string, role: Member['role']) {
-  check(await sb().from('members').update({ role }).eq('email', email));
+  const { data } = check(await sb().from('members').update({ role }).eq('email', email).select('email'));
+  if (!(data as unknown[] | null)?.length) throw new Error(NOTHING_CHANGED);
 }
 
 /** Removing someone also resets the invite link, inside the database, if one is on. */
 export async function removeMember(email: string) {
-  check(await sb().from('members').delete().eq('email', email));
+  const { data } = check(await sb().from('members').delete().eq('email', email).select('email'));
+  if (!(data as unknown[] | null)?.length) throw new Error(NOTHING_CHANGED);
 }
 
 /* ---------- invite link ---------- */
