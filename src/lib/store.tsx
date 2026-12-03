@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { AppData, Comment, Company, Contact, ID, Project, Settings, ToolRecord } from './types';
+import type { AppData, AttachmentRef, Comment, Company, Contact, ID, Project, Settings, StoredMarkup, ToolRecord } from './types';
 import { buildSeedData } from './seed';
 import { getTool, nounLower, type Ctx } from './tools';
 import { todayISO, uid } from './format';
@@ -70,6 +70,12 @@ export interface StoreApi {
   deleteRecord: (toolKey: string, id: ID) => void;
   addComment: (toolKey: string, id: ID, text: string, kind?: Comment['kind']) => void;
   updateComment: (toolKey: string, id: ID, commentId: ID, patch: Partial<Comment>) => void;
+  /**
+   * Markups on a drawing sheet. Each one is saved on its own (added, or replaced by id),
+   * so two people marking up the same sheet at once both keep their work.
+   */
+  upsertMarkup: (drawingId: ID, markup: StoredMarkup) => void;
+  removeMarkup: (drawingId: ID, markupId: ID) => void;
   /** Local mode: replace everything. Team mode: add/update everything in the file (nothing is deleted). */
   replaceAll: (d: AppData) => Promise<void>;
   resetDemo: () => Promise<void>;
@@ -462,7 +468,11 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
         push(() => (ev ? remote.appendComment(id, ev, full) : remote.patchRecord(id, full)));
       },
       deleteRecord: (toolKey, id) => {
-        findRecord(toolKey, id)?.attachments?.forEach((a) => void deleteFile(a.id));
+        const gone = findRecord(toolKey, id);
+        gone?.attachments?.forEach((a) => void deleteFile(a.id));
+        // A drawing's PDF can be shared by several sheets (one per page); delete it with the last of them.
+        const sheet = (gone?.sheetFile as AttachmentRef | undefined)?.id;
+        if (sheet && !(data.records[toolKey] ?? []).some((r) => r.id !== id && (r.sheetFile as AttachmentRef | undefined)?.id === sheet)) void deleteFile(sheet);
         mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).filter((r) => r.id !== id) } }));
         push(() => remote.deleteRows('records', [id]));
       },
@@ -471,6 +481,17 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
         const c: Comment = { id: uid('c'), authorId: userId, date: now, text, kind };
         mapRecord(toolKey, id, (r) => ({ ...r, updatedAt: now, comments: [...(r.comments ?? []), c] }));
         push(() => remote.appendComment(id, c, { updatedAt: now }));
+      },
+      upsertMarkup: (drawingId, markup) => {
+        mapRecord('drawings', drawingId, (r) => {
+          const list = Array.isArray(r.markups) ? (r.markups as StoredMarkup[]) : [];
+          return { ...r, markups: list.some((m) => m.id === markup.id) ? list.map((m) => (m.id === markup.id ? markup : m)) : [...list, markup] };
+        });
+        push(() => remote.upsertMarkup(drawingId, markup));
+      },
+      removeMarkup: (drawingId, markupId) => {
+        mapRecord('drawings', drawingId, (r) => ({ ...r, markups: (Array.isArray(r.markups) ? (r.markups as StoredMarkup[]) : []).filter((m) => m.id !== markupId) }));
+        push(() => remote.removeMarkup(drawingId, markupId));
       },
       updateComment: (toolKey, id, commentId, patch) => {
         const r = findRecord(toolKey, id);

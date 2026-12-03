@@ -34,6 +34,11 @@ function safeName(name: string): string {
   return name.replace(/[^\w.\-]+/g, '_').slice(-120) || 'file';
 }
 
+/** Saves something made in the browser (a resized photo, a thumbnail) as an attachment. */
+export function putBlob(blob: Blob, name: string): Promise<AttachmentRef> {
+  return putFile(new File([blob], name, { type: blob.type }));
+}
+
 export async function putFile(file: File): Promise<AttachmentRef> {
   const meta = { name: file.name, size: file.size, type: file.type, addedAt: new Date().toISOString() };
   if (supabase) {
@@ -70,6 +75,7 @@ export async function getFile(id: string): Promise<Blob | undefined> {
 }
 
 export async function deleteFile(id: string): Promise<void> {
+  forgetFileUrl(id);
   try {
     if (supabase) {
       await supabase.storage.from(BUCKET).remove([id]);
@@ -85,4 +91,43 @@ export async function deleteFile(id: string): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+/**
+ * A link the browser can show (an <img src>, a download link) for a stored file.
+ * Each file is fetched once and kept while the page is open, so galleries and
+ * viewers can ask for the same file as often as they like. Call forgetFileUrl
+ * when a file is deleted.
+ */
+const urlCache = new Map<string, Promise<string>>();
+const URL_CACHE_MAX = 400;
+
+export function fileUrl(id: string): Promise<string> {
+  let p = urlCache.get(id);
+  if (p) {
+    // Mark as recently used.
+    urlCache.delete(id);
+    urlCache.set(id, p);
+    return p;
+  }
+  p = getFile(id).then((blob) => {
+    if (!blob) throw new Error('This file is no longer available.');
+    return URL.createObjectURL(blob);
+  });
+  urlCache.set(id, p);
+  p.catch(() => {
+    if (urlCache.get(id) === p) urlCache.delete(id);
+  });
+  if (urlCache.size > URL_CACHE_MAX) {
+    const oldest = urlCache.keys().next().value;
+    if (oldest !== undefined) forgetFileUrl(oldest);
+  }
+  return p;
+}
+
+export function forgetFileUrl(id: string): void {
+  const p = urlCache.get(id);
+  if (!p) return;
+  urlCache.delete(id);
+  p.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
 }

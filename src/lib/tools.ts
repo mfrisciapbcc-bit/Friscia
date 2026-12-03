@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react';
 import {
   CalendarRange,
+  Camera,
   Eye,
   FileCheck2,
   FileDiff,
@@ -110,6 +111,8 @@ export interface ToolDef {
   customList?: boolean;
   /** Auto-set date fields when a status is reached. */
   statusDates?: Record<string, string>;
+  /** Leave this tool's items out of "recent activity" feeds (e.g. bulk photo uploads). */
+  quiet?: boolean;
 }
 
 export const COST_CODES = [
@@ -545,8 +548,46 @@ const DRAWINGS: ToolDef = {
     { key: 'issueDate', label: 'Issue date', type: 'date', defaultValue: today, span: 3 },
     { key: 'notes', label: 'Notes', type: 'textarea', span: 6 },
   ],
-  listColumns: ['sheetNumber', 'title', 'discipline', 'revision', 'setName', 'issueDate', 'status'],
+  // The sheet PDF and its markups are saved on the drawing by the viewer, not typed into the form:
+  //   sheetFile  the uploaded PDF (an attachment reference)
+  //   sheetPage  which page of that PDF is this sheet (1 when the file is a single sheet)
+  //   markups    the markups and pinned comments drawn on the sheet
+  computed: [
+    { key: 'sheet', label: 'PDF', kind: 'text', value: (r) => (r.sheetFile ? 'Attached' : '') },
+    { key: 'markupCount', label: 'Markups', kind: 'number', value: (r) => (Array.isArray(r.markups) && r.markups.length ? r.markups.length : '') },
+  ],
+  listColumns: ['sheetNumber', 'title', 'discipline', 'revision', 'setName', 'issueDate', 'sheet', 'markupCount', 'status'],
   defaultSort: { key: 'sheetNumber', dir: 'asc' },
+};
+
+export const PHOTO_PHASES = ['Pre-construction', 'Progress', 'Final'] as const;
+export type PhotoPhase = (typeof PHOTO_PHASES)[number];
+
+const PHOTOS: ToolDef = {
+  key: 'photos',
+  name: 'Photos',
+  singular: 'Photo',
+  description: 'Pre-construction, progress and final photos of the job.',
+  icon: Camera,
+  group: 'Field',
+  numberPrefix: 'PH-',
+  numberPad: 4,
+  titleField: 'caption',
+  customList: true,
+  quiet: true,
+  // The picture itself is saved by the Photos page, not typed into a form:
+  //   image, thumb   attachment references for the full-size picture and its small preview
+  //                  (both are also listed in `attachments`, so deleting the photo deletes the files)
+  //   width, height  pixel size of the full-size picture
+  fields: [
+    { key: 'caption', label: 'Caption', type: 'text', span: 6 },
+    { key: 'phase', label: 'Phase', type: 'select', options: [...PHOTO_PHASES], required: true, defaultValue: () => 'Progress', span: 2 },
+    { key: 'takenOn', label: 'Date taken', type: 'date', defaultValue: today, span: 2 },
+    { key: 'area', label: 'Location / area', type: 'text', span: 2, placeholder: 'Roof, north elevation, Room 104' },
+    { key: 'notes', label: 'Notes', type: 'textarea', span: 6 },
+  ],
+  listColumns: ['number', 'caption', 'phase', 'takenOn', 'area'],
+  defaultSort: { key: 'takenOn', dir: 'desc' },
 };
 
 /** Approved commitment change orders linked to a commitment. */
@@ -630,7 +671,7 @@ const BUDGET: ToolDef = {
   defaultSort: { key: 'costCode', dir: 'asc' },
 };
 
-export const TOOLS: ToolDef[] = [RFIS, SUBMITTALS, MEETINGS, SCHEDULE, DRAWINGS, DAILY_LOGS, PUNCH, OBSERVATIONS, BUDGET, COMMITMENTS, CHANGE_ORDERS];
+export const TOOLS: ToolDef[] = [RFIS, SUBMITTALS, MEETINGS, SCHEDULE, DRAWINGS, DAILY_LOGS, PHOTOS, PUNCH, OBSERVATIONS, BUDGET, COMMITMENTS, CHANGE_ORDERS];
 
 export const TOOL_MAP: Record<string, ToolDef> = Object.fromEntries(TOOLS.map((t) => [t.key, t]));
 
@@ -688,6 +729,11 @@ export function recordTitle(tool: ToolDef, r: ToolRecord): string {
   if (tool.key === 'dailyLogs' && typeof v === 'string') {
     const d = new Date(`${v}T00:00:00`);
     return isNaN(d.getTime()) ? 'Daily log' : `Daily log – ${d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' })}`;
+  }
+  if (tool.key === 'photos' && !(typeof v === 'string' && v)) {
+    const d = typeof r.takenOn === 'string' && r.takenOn ? new Date(`${r.takenOn}T00:00:00`) : null;
+    const phase = typeof r.phase === 'string' && r.phase ? `${r.phase} photo` : 'Photo';
+    return d && !isNaN(d.getTime()) ? `${phase} – ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}` : phase;
   }
   return typeof v === 'string' && v ? v : '(untitled)';
 }

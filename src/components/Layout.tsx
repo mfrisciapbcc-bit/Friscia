@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router';
 import { Building2, ContactRound, FolderKanban, LayoutDashboard, LoaderCircle, Menu, RefreshCw, Settings as SettingsIcon, SlidersHorizontal, UsersRound, X } from 'lucide-react';
 import { APP_NAME } from '../config';
@@ -6,6 +6,9 @@ import { TEAM_MODE } from '../lib/backend';
 import { contactById, projectRecords, useStore } from '../lib/store';
 import { TOOL_GROUPS, TOOLS, isActive, isOverdue } from '../lib/tools';
 import { Avatar, cx } from './ui';
+
+// The AI assistant needs the shared team database, so it is only offered in team mode.
+const AssistantLauncher = lazy(() => import('./assistant/AssistantLauncher'));
 
 function Logo() {
   return (
@@ -210,6 +213,12 @@ export function Layout() {
               <Sidebar projectId={projectId} />
             </div>
           </div>
+        )}
+
+        {TEAM_MODE && !loading && (
+          <Suspense fallback={null}>
+            <AssistantLauncher />
+          </Suspense>
         )}
 
         <main className="min-w-0 flex-1 px-[max(16px,env(safe-area-inset-left))] pt-6 pb-16 sm:px-6 lg:px-8">

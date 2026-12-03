@@ -249,6 +249,34 @@ returns void language sql security invoker set search_path = public as $$
    where id = p_id;
 $$;
 
+-- Markups on a drawing sheet are saved one at a time (added, or replaced by
+-- id), so two people marking up the same sheet at once both keep their work.
+create or replace function public.upsert_markup(p_id text, p_markup jsonb)
+returns void language sql security invoker set search_path = public as $$
+  update public.records r
+     set data = r.data || jsonb_build_object('markups',
+           case
+             when jsonb_typeof(r.data -> 'markups') = 'array'
+              and exists (select 1 from jsonb_array_elements(r.data -> 'markups') m where m ->> 'id' = p_markup ->> 'id')
+             then (select jsonb_agg(case when t.m ->> 'id' = p_markup ->> 'id' then p_markup else t.m end order by t.ord)
+                     from jsonb_array_elements(r.data -> 'markups') with ordinality as t(m, ord))
+             when jsonb_typeof(r.data -> 'markups') = 'array'
+             then (r.data -> 'markups') || jsonb_build_array(p_markup)
+             else jsonb_build_array(p_markup)
+           end)
+   where r.id = p_id and r.tool = 'drawings' and coalesce(p_markup ->> 'id', '') <> '';
+$$;
+
+create or replace function public.remove_markup(p_id text, p_markup_id text)
+returns void language sql security invoker set search_path = public as $$
+  update public.records r
+     set data = r.data || jsonb_build_object('markups',
+           coalesce((select jsonb_agg(t.m order by t.ord)
+                       from jsonb_array_elements(r.data -> 'markups') with ordinality as t(m, ord)
+                      where t.m ->> 'id' is distinct from p_markup_id), '[]'::jsonb))
+   where r.id = p_id and r.tool = 'drawings' and jsonb_typeof(r.data -> 'markups') = 'array';
+$$;
+
 -- Creates an item with the next number for its project and tool
 -- (RFI-012, SUB-004, ...). Numbers never collide, even when two people
 -- create items at the same moment.
@@ -309,9 +337,11 @@ grant execute on function public.is_member(), public.is_admin() to authenticated
 revoke execute on function public.get_invite(), public.set_invite(text), public.join_team(text) from public, anon;
 grant execute on function public.get_invite(), public.set_invite(text), public.join_team(text) to authenticated;
 revoke execute on function public.patch_record(text, jsonb), public.append_comment(text, jsonb, jsonb),
-  public.create_record(text, text, text, text, int, jsonb) from public, anon;
+  public.create_record(text, text, text, text, int, jsonb),
+  public.upsert_markup(text, jsonb), public.remove_markup(text, text) from public, anon;
 grant execute on function public.patch_record(text, jsonb), public.append_comment(text, jsonb, jsonb),
-  public.create_record(text, text, text, text, int, jsonb) to authenticated;
+  public.create_record(text, text, text, text, int, jsonb),
+  public.upsert_markup(text, jsonb), public.remove_markup(text, text) to authenticated;
 
 
 -- 5. File attachments ---------------------------------------------------------

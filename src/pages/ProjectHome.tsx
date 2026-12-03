@@ -56,6 +56,7 @@ export function ProjectHome() {
     ].sort((a, b) => a.date.localeCompare(b.date));
 
     const activity: { c: Comment; item: ToolItem }[] = all
+      .filter((item) => !item.tool.quiet)
       .flatMap((item) => item.r.comments.map((c) => ({ c, item })))
       .sort((a, b) => b.c.date.localeCompare(a.c.date))
       .slice(0, 8);

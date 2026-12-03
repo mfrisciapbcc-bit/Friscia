@@ -73,6 +73,9 @@ export interface AttachmentRef {
   addedAt: string;
 }
 
+/** A markup or pinned comment drawn on a drawing sheet. The drawing viewer owns the rest of its shape. */
+export type StoredMarkup = { id: ID } & Record<string, unknown>;
+
 /** Generic record stored by every project tool (RFIs, Submittals, etc.). */
 export interface ToolRecord {
   id: ID;

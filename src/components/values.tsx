@@ -110,6 +110,8 @@ export function CellValue({ tool, fieldKey, r, ctx, projectId }: { tool: ToolDef
       return v ? <span className={cx('whitespace-nowrap', late && 'font-semibold text-danger')}>{fmtDate(v)}</span> : <span className="text-muted">—</span>;
     }
     if (comp.kind === 'percent') return <span className="tnum">{String(v)}%</span>;
+    if (v === '' || v == null) return <span className="text-muted">—</span>;
+    if (comp.kind === 'text') return String(v);
     return <span className="tnum">{fmtNumber(v)}</span>;
   }
   const f = fieldDef(tool, fieldKey);

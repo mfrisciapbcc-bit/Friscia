@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { Download, Plus, Search } from 'lucide-react';
 import { useProjectRoute } from '../lib/hooks';
 import { projectRecords } from '../lib/store';
@@ -8,10 +8,13 @@ import { downloadText, slug, toCSV } from '../lib/csv';
 import { fmtMoney, plural, todayISO } from '../lib/format';
 import { textValue } from '../components/values';
 import { RecordTable } from '../components/RecordTable';
-import { Button, EmptyState, PageHeader, Panel, cx } from '../components/ui';
+import { Button, EmptyState, LazyPage, PageHeader, Panel, cx } from '../components/ui';
 import { NotFound } from './NotFound';
 import { SchedulePage } from './SchedulePage';
 import { BudgetPage } from './BudgetPage';
+
+const PhotosPage = lazy(() => import('./PhotosPage'));
+const DrawingsUpload = lazy(() => import('../components/drawings/DrawingsUpload'));
 
 type Quick = 'open' | 'overdue' | 'mine' | 'closed' | 'all';
 
@@ -33,6 +36,13 @@ export function ToolListPage() {
   if (!project || !tool) return <NotFound />;
   if (tool.key === 'schedule') return <SchedulePage />;
   if (tool.key === 'budget') return <BudgetPage />;
+  if (tool.key === 'photos') {
+    return (
+      <LazyPage>
+        <PhotosPage key={project.id} />
+      </LazyPage>
+    );
+  }
   return <GenericList key={tool.key} tool={tool} project={project} records={projectRecords(data, tool.key, project.id)} ctx={ctx(project)} />;
 }
 
@@ -93,6 +103,11 @@ function GenericList({ tool, project, records, ctx }: { tool: ToolDef; project: 
             <Button icon={<Download size={16} />} onClick={() => exportRecordsCSV(tool, project, filtered, ctx)} disabled={!filtered.length}>
               Export CSV
             </Button>
+            {tool.key === 'drawings' && (
+              <Suspense fallback={null}>
+                <DrawingsUpload project={project} />
+              </Suspense>
+            )}
             <Button variant="primary" icon={<Plus size={17} />} to={`/p/${project.id}/${tool.key}/new`}>
               New {nounLower(tool.singular)}
             </Button>

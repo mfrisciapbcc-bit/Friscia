@@ -1,4 +1,5 @@
-import { HashRouter, MemoryRouter, Route, Routes, useParams } from 'react-router';
+import { lazy } from 'react';
+import { HashRouter, MemoryRouter, Navigate, Route, Routes, useParams } from 'react-router';
 import { StoreProvider } from './lib/store';
 import { Layout } from './components/Layout';
 import { Portfolio } from './pages/Portfolio';
@@ -12,11 +13,31 @@ import { Settings } from './pages/Settings';
 import { NotFound } from './pages/NotFound';
 import { Team } from './pages/Team';
 import { AuthGate } from './components/Auth';
+import { LazyPage } from './components/ui';
+
+// The drawing viewer carries the PDF engine, so it is only downloaded when a drawing is opened.
+const DrawingViewerPage = lazy(() => import('./pages/DrawingViewerPage'));
 
 /** Re-mount forms when the target record changes so their state resets. */
 function FormRoute({ mode }: { mode: 'new' | 'edit' }) {
   const { projectId, tool, recordId } = useParams();
+  // Photos are added and edited on the Photos page itself, not in a form.
+  if (tool === 'photos') return <Navigate to={`/p/${projectId}/photos${recordId ? `?open=${recordId}` : ''}`} replace />;
   return <RecordFormPage key={`${projectId}/${tool}/${recordId ?? 'new'}`} mode={mode} />;
+}
+
+/** Most items open on the standard detail page; drawings open in the sheet viewer and photos in the gallery. */
+function DetailRoute() {
+  const { projectId, tool, recordId } = useParams();
+  if (tool === 'photos') return <Navigate to={`/p/${projectId}/photos?open=${recordId}`} replace />;
+  if (tool === 'drawings') {
+    return (
+      <LazyPage>
+        <DrawingViewerPage key={recordId} />
+      </LazyPage>
+    );
+  }
+  return <RecordDetailPage />;
 }
 
 function ProjectSettingsRoute({ mode }: { mode: 'new' | 'edit' }) {
@@ -39,7 +60,7 @@ function AppRoutes() {
           <Route path="settings" element={<ProjectSettingsRoute mode="edit" />} />
           <Route path=":tool" element={<ToolListPage />} />
           <Route path=":tool/new" element={<FormRoute mode="new" />} />
-          <Route path=":tool/:recordId" element={<RecordDetailPage />} />
+          <Route path=":tool/:recordId" element={<DetailRoute />} />
           <Route path=":tool/:recordId/edit" element={<FormRoute mode="edit" />} />
         </Route>
         <Route path="*" element={<NotFound />} />

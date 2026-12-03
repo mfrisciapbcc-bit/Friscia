@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { Suspense, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { X } from 'lucide-react';
+import { LoaderCircle, X } from 'lucide-react';
 import type { Tone } from '../lib/tools';
 import { initials } from '../lib/format';
 
@@ -249,5 +249,20 @@ export function Toast({ message, onDone }: { message: string; onDone: () => void
     <div className="no-print fixed bottom-[max(16px,env(safe-area-inset-bottom))] left-1/2 z-[60] -translate-x-1/2 rounded-lg bg-ink px-4 py-2.5 text-[14px] font-semibold text-surface shadow-lg" role="status">
       {message}
     </div>
+  );
+}
+
+/** Wraps a page that is downloaded on demand, showing a quiet loading line meanwhile. */
+export function LazyPage({ children, label = 'Loading…' }: { children: ReactNode; label?: string }) {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center gap-2 py-16 text-muted" role="status">
+          <LoaderCircle size={18} className="animate-spin" /> {label}
+        </div>
+      }
+    >
+      {children}
+    </Suspense>
   );
 }

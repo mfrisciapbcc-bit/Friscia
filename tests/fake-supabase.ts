@@ -182,6 +182,18 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> 
       return delay(update(String(p.p_id), (d) => ({ ...d, ...(p.p_patch as Json) })));
     case 'append_comment':
       return delay(update(String(p.p_id), (d) => ({ ...d, ...(p.p_patch as Json), comments: [...((d.comments as unknown[]) ?? []), p.p_comment] })));
+    case 'upsert_markup': {
+      const m = p.p_markup as Json;
+      if (!m || !m.id) return delay(ok(null));
+      return delay(
+        update(String(p.p_id), (d) => {
+          const list = Array.isArray(d.markups) ? (d.markups as Json[]) : [];
+          return { ...d, markups: list.some((x) => x.id === m.id) ? list.map((x) => (x.id === m.id ? m : x)) : [...list, m] };
+        }),
+      );
+    }
+    case 'remove_markup':
+      return delay(update(String(p.p_id), (d) => (Array.isArray(d.markups) ? { ...d, markups: (d.markups as Json[]).filter((x) => x.id !== p.p_markup_id) } : d)));
     case 'create_record': {
       if (!isMember()) return delay(rls());
       const same = records.filter((r) => r.project_id === p.p_project_id && r.tool === p.p_tool);
@@ -219,6 +231,31 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> 
       return delay({ data: null, error: { message: `Could not find the function public.${name}`, code: 'PGRST202' } });
   }
 }
+
+/* ---------- file storage (IndexedDB) ---------- */
+
+let filesDb: Promise<IDBDatabase> | null = null;
+function openFiles(): Promise<IDBDatabase> {
+  filesDb ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open('fake-supabase-files', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('files');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return filesDb;
+}
+async function fileTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await openFiles();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('files', mode);
+    const req = fn(tx.objectStore('files'));
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+const filePut = (path: string, blob: Blob) => fileTx('readwrite', (s) => s.put(blob, path));
+const fileGet = (path: string) => fileTx<Blob | undefined>('readonly', (s) => s.get(path));
+const fileDelete = (path: string) => fileTx('readwrite', (s) => s.delete(path));
 
 type AuthCb = (event: string, session: unknown) => void;
 const authListeners = new Set<AuthCb>();
@@ -282,22 +319,21 @@ export function createClient() {
     },
     removeChannel: (ch: { unsubscribe: () => void }) => ch.unsubscribe(),
     storage: {
+      // Files are kept as real blobs in IndexedDB (shared by every tab), so PDFs and photos survive intact.
       from: () => ({
-        upload: async (path: string, file: File) => {
+        upload: async (path: string, file: Blob) => {
           if (!isMember()) return rls();
-          const db = load();
-          db.files[path] = { type: file.type, text: await file.text() };
-          save(db);
+          if (await fileGet(path)) return { data: null, error: { message: 'The resource already exists' } };
+          await filePut(path, file);
           return ok({ path });
         },
         download: async (path: string) => {
-          const f = isMember() ? load().files[path] : undefined;
-          return f ? ok(new Blob([f.text], { type: f.type })) : { data: null, error: { message: 'Object not found' } };
+          const f = isMember() ? await fileGet(path) : undefined;
+          return f ? ok(f) : { data: null, error: { message: 'Object not found' } };
         },
         remove: async (paths: string[]) => {
-          const db = load();
-          paths.forEach((p) => delete db.files[p]);
-          save(db);
+          if (!isMember()) return ok(null);
+          await Promise.all(paths.map((p) => fileDelete(p)));
           return ok(null);
         },
       }),

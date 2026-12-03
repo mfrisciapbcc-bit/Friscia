@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type { AppData, Comment, Company, Contact, Project, ToolRecord } from './types';
+import type { AppData, Comment, Company, Contact, Project, StoredMarkup, ToolRecord } from './types';
 import type { ToolDef } from './tools';
 
 /**
@@ -136,6 +136,15 @@ export async function patchRecord(id: string, patch: Record<string, unknown>) {
 
 export async function appendComment(id: string, comment: Comment, patch: Record<string, unknown> = {}) {
   check(await sb().rpc('append_comment', { p_id: id, p_comment: comment, p_patch: patch }));
+}
+
+/** Adds a markup to a drawing, or replaces the one with the same id, without touching anyone else's. */
+export async function upsertMarkup(id: string, markup: StoredMarkup) {
+  check(await sb().rpc('upsert_markup', { p_id: id, p_markup: markup }));
+}
+
+export async function removeMarkup(id: string, markupId: string) {
+  check(await sb().rpc('remove_markup', { p_id: id, p_markup_id: markupId }));
 }
 
 export async function saveCompanyName(companyName: string) {
