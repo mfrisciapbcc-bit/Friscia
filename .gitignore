@@ -4,3 +4,6 @@ dist-preview
 dist-teamtest
 *.local
 .DS_Store
+
+# Agent worktrees used while building
+.claude/worktrees/
