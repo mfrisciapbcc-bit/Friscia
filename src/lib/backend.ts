@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AppData, Comment, Company, Contact, Project, StoredMarkup, ToolRecord } from './types';
 import type { ToolDef } from './tools';
-import { DEFAULT_AI_MODEL } from './aiModels';
+import { AI_MODELS, DEFAULT_AI_MODEL } from './aiModels';
 
 /**
  * Team mode: when the site is built with VITE_SUPABASE_URL and
@@ -351,4 +351,162 @@ export async function getAiSettings(): Promise<AiSettings> {
   } catch {
     return DEFAULT_AI_SETTINGS;
   }
+}
+
+/** Admins only (the database refuses anyone else). */
+export async function saveAiSettings(next: AiSettings): Promise<void> {
+  check(await sb().from('ai_settings').upsert({ id: 'main', model: next.model, daily_limit: next.dailyLimit }));
+}
+
+/** What the relay's connection check (GET /health) reports. */
+export interface AssistantHealth {
+  member: boolean;
+  admin: boolean;
+  /** An AI key has been saved for the function. */
+  hasKey: boolean;
+  /** Whether Anthropic accepts the key. Null when that was not, or could not be, tested. */
+  keyWorks: boolean | null;
+  /** The assistant's part of the database is installed. */
+  database: boolean;
+  /** The model ids the function will pass on. */
+  models: string[];
+  limit: number;
+  usedToday: number;
+}
+
+/**
+ * Where setting up the assistant has got to, as one answer:
+ *   working        everything is connected
+ *   not_added      the "assistant" function is not there (the address answers "not found")
+ *   no_answer      the team database answers but the function gave nothing a browser may read:
+ *                  not added yet, or Supabase's own sign-in check is still switched on for it
+ *   sign_in_check  Supabase's own sign-in check turned the request away before the function ran
+ *   no_database    the database update has not been run
+ *   no_key         the AI key has not been saved
+ *   key_rejected   Anthropic does not accept the saved key
+ *   key_untested   a key is saved, but Anthropic could not be asked about it just now
+ *   out_of_date    the function is an older copy that does not know the current models
+ *   signed_out     this browser's sign-in has expired
+ *   not_admin      the signed-in person is not an admin any more
+ *   unreachable    nothing could be reached (no connection, or Supabase is not answering)
+ */
+export type AssistantState =
+  | 'working'
+  | 'not_added'
+  | 'no_answer'
+  | 'sign_in_check'
+  | 'no_database'
+  | 'no_key'
+  | 'key_rejected'
+  | 'key_untested'
+  | 'out_of_date'
+  | 'signed_out'
+  | 'not_admin'
+  | 'unreachable';
+
+export interface AssistantCheck {
+  state: AssistantState;
+  health: AssistantHealth | null;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Does the team's Supabase project answer at all? Tells "the function is missing" apart from "no connection". */
+async function supabaseAnswers(): Promise<boolean> {
+  try {
+    const res = (await sb().rpc('is_member')) as { error: unknown; status?: number };
+    return !res.error || (typeof res.status === 'number' && res.status > 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Runs the full connection check, including asking Anthropic whether the saved key works (admins only). */
+export async function checkAssistant(): Promise<AssistantCheck> {
+  const none = (state: AssistantState): AssistantCheck => ({ state, health: null });
+  const auth = await assistantAuth();
+  if (!auth) return none('signed_out');
+
+  let res: Response;
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => giveUp.abort(), 30_000);
+  try {
+    res = await fetch(`${assistantEndpoint()}/health?deep=1`, {
+      headers: { authorization: `Bearer ${auth.token}`, apikey: auth.apikey },
+      cache: 'no-store',
+      signal: giveUp.signal,
+    });
+  } catch {
+    // Nothing a browser is allowed to read came back. If the database answers, the connection is
+    // fine and it is the function that is missing or closed off.
+    return none((await supabaseAnswers()) ? 'no_answer' : 'unreachable');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    // not JSON: handled by the checks below
+  }
+  const relay = isRecord(body) && typeof body.relay === 'string' ? body.relay : '';
+  if (res.status === 404) return none('not_added');
+  if (res.status === 401) return none(relay === 'not_signed_in' ? 'signed_out' : 'sign_in_check');
+  if (!res.ok || !isRecord(body) || body.ok !== true) return none('unreachable');
+
+  const health: AssistantHealth = {
+    member: body.member === true,
+    admin: body.admin === true,
+    hasKey: body.hasKey === true,
+    keyWorks: typeof body.keyWorks === 'boolean' ? body.keyWorks : null,
+    database: body.database === true,
+    models: Array.isArray(body.models) ? body.models.filter((m): m is string => typeof m === 'string') : [],
+    limit: typeof body.limit === 'number' ? body.limit : 0,
+    usedToday: typeof body.usedToday === 'number' ? body.usedToday : 0,
+  };
+  const state: AssistantState = !health.admin
+    ? 'not_admin'
+    : !health.database
+      ? 'no_database'
+      : !health.hasKey
+        ? 'no_key'
+        : health.keyWorks === false
+          ? 'key_rejected'
+          : AI_MODELS.some((m) => !health.models.includes(m.id))
+            ? 'out_of_date'
+            : health.keyWorks === null
+              ? 'key_untested'
+              : 'working';
+  return { state, health };
+}
+
+/** One person's use of one model over the period asked for. */
+export interface AiUsageRow {
+  email: string;
+  model: string;
+  /** Requests counted against the daily limit. */
+  requests: number;
+  requestsToday: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+/** Usage for the last so-many days. Admins get everyone's; anyone else only their own (the database decides). */
+export async function getAiUsage(days = 30): Promise<AiUsageRow[]> {
+  const { data, error } = await sb().rpc('ai_usage_summary', { p_days: days });
+  if (error) throw error;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0);
+  return (Array.isArray(data) ? data : []).filter(isRecord).map((r) => ({
+    email: String(r.email ?? ''),
+    model: String(r.model ?? ''),
+    requests: n(r.requests),
+    requestsToday: n(r.requests_today),
+    inputTokens: n(r.input_tokens),
+    outputTokens: n(r.output_tokens),
+    cacheReadTokens: n(r.cache_read_tokens),
+    cacheWriteTokens: n(r.cache_write_tokens),
+  }));
 }

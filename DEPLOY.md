@@ -93,9 +93,72 @@ If that person is an **admin**, click **Remove admin** for them on the Team page
 
 ---
 
+## Turn on the assistant
+
+Optional, about 15 minutes, no coding. The assistant is a chat panel that answers questions about your projects ("which RFIs are overdue on the library job?") and can make changes when asked. It runs on Claude, an AI service from a company called Anthropic, which you pay for by use.
+
+You do three things: update the database, get an AI key from Anthropic, and add one small "function" to the Supabase project you already have. The function is the go-between: it keeps the AI key on Supabase's side, so the key never reaches anyone's browser, and it only answers people on your Team list.
+
+Do this signed in to Groundwork as an **admin**. A short version of the same steps is on the **Team** page, under **Assistant**.
+
+1. **Update the database.**
+   - In Supabase, open your project, then **SQL Editor** in the left menu, then **New query**.
+   - Open [`supabase/schema.sql`](supabase/schema.sql) from this repo and copy all of it into the editor. Paste it exactly as it is: there is nothing to edit this time.
+   - Click **Run**. You should see *Success. No rows returned.* It keeps all your data and your admins.
+
+2. **Get an AI key, and set a spending limit.**
+   - Go to **console.anthropic.com** and create an account for your company.
+   - Open **Settings** → **Billing** and add a payment method. Anthropic works on credit you buy in advance: $20 is plenty to start.
+   - Open **Settings** → **Limits** and set a **monthly spending limit** you are comfortable with (for example $50). Anthropic stops answering when it is reached, so the bill can never surprise you.
+   - Open **API keys**, click **Create key**, name it `groundwork`, and copy the key. It starts with `sk-ant-` and is shown only once. Treat it like a password: don't email it or paste it into a chat.
+
+3. **Add the function to Supabase.**
+   - In Groundwork, go to **Team** → **Assistant** → **How to set it up**, and click **Copy the function code**.
+   - In Supabase, open **Edge Functions** in the left menu. Click **Deploy a new function**, then **Via Editor**.
+   - The editor opens with some sample code in it. Select all of the sample, delete it, and paste what you copied.
+   - In the **Function name** box, type exactly `assistant` (all lower case, nothing else). The name matters: the site looks for a function with this name.
+   - Click **Deploy function** and wait until it says the function is deployed.
+
+4. **Switch off "Verify JWT with legacy secret".**
+   - Still in **Edge Functions**, click the **assistant** function, then open its **Details** tab (some versions of the dashboard call it **Settings**).
+   - Turn **off** the switch named **Verify JWT with legacy secret**, then click **Save changes**.
+
+   Why: that switch is an older way for Supabase to check who is calling, and your site signs people in the newer way, so with it left on nobody could get through; the function does the checking itself, by asking your database whether the person is on your Team list.
+
+5. **Save the AI key as a secret.**
+   - In **Edge Functions**, open **Secrets** (in the menu beside the list of functions).
+   - Add a new secret. For the name, type exactly `ANTHROPIC_API_KEY`. For the value, paste the key from step 2.
+   - Click **Save**. Supabase hides the value from then on; that is normal.
+
+6. **Check it.**
+   - Back in Groundwork, go to **Team** → **Assistant** and click **Check connection**.
+   - It should say **The assistant is connected and working.** If it says anything else, it names what is missing and which step to go back to. Fix that and click **Check connection** again.
+
+On the same panel you can then choose which AI model the assistant uses and how many requests each person may send a day, and see who has used it.
+
+**What the assistant costs.** You pay Anthropic only for what your team asks; Supabase's free plan covers the function.
+
+- On the default model (Claude Opus 5.5), an ordinary question costs **a few cents**: about 7¢. Ten people asking ten questions each on a working day comes to roughly $7 a day.
+- The cheaper models cost less: Claude Sonnet 5.5 is about half (around 3¢ a question), and Claude Haiku 5.5 is under 1¢. Choose on the Team page; the change takes effect straight away.
+- Long conversations, and questions that need a lot of project information, cost more than short ones.
+- **The daily limit caps it.** Each person gets a set number of requests a day (300 unless you change it). One question usually takes two to six requests, because the assistant looks things up before it answers. When someone reaches the limit, the assistant tells them it starts again at midnight, Chicago time.
+- The **monthly spending limit** you set at Anthropic in step 2 is the hard stop for the whole company.
+- The Team page shows an estimate of what each person has used in the last 30 days. The real bill is in the Anthropic console.
+
+**What gets sent.** When someone asks the assistant a question, the question and the project information needed to answer it are sent to Anthropic, the company that makes Claude. Nothing is sent while nobody is using the assistant.
+
+**How to turn it off.**
+
+- **For a while**: on the Team page, set the daily limit to **0** and save. The assistant tells people it is paused. Set it back to turn it on again.
+- **For good**: in Supabase, open **Edge Functions** → **Secrets** and delete `ANTHROPIC_API_KEY`, or delete the **assistant** function itself. Either one stops it at once; the rest of Groundwork carries on as before. You can also delete the key in the Anthropic console, which makes it useless everywhere.
+
+**If the Team page ever says the assistant function needs updating**, repeat step 3: copy the code, open the **assistant** function in Supabase, replace the old code with the new, and deploy it again. Steps 4 and 5 stay as they are.
+
+---
+
 ## What it costs
 
-Both free plans cover a small team:
+Both free plans cover a small team (the assistant, if you turn it on, is paid for separately by use: see "Turn on the assistant" above):
 
 - **Supabase Free**: 500 MB of data (a very large number of RFIs and logs) and 1 GB of attachments. A free project **pauses after about a week with no activity**. You'll get an email, and one click in Supabase restores it. If you outgrow it or don't want pauses, **Pro is $25/month**.
 - **Netlify Free**: plenty for an internal tool, and commercial use is allowed.
