@@ -37,6 +37,13 @@ export interface Markup {
   at: string;
   /** When its note was last changed, if ever. */
   editedAt?: string;
+  /**
+   * Width and height (page units) of the sheet the coordinates were measured on. When the
+   * drawing's file is replaced by one of another size, the markup is scaled to the new sheet.
+   */
+  sheet?: [number, number];
+  /** Not saved: true when this markup was made on a sheet of another size and has been scaled to fit this one. */
+  resized?: boolean;
 }
 
 export const MARKUP_KINDS: MarkupKind[] = ['pen', 'highlight', 'line', 'arrow', 'rect', 'ellipse', 'cloud', 'text', 'pin'];
@@ -101,15 +108,51 @@ function parseMarkup(v: unknown): Markup | null {
     by: typeof o.by === 'string' ? o.by : '',
     at: typeof o.at === 'string' ? o.at : '',
     editedAt: typeof o.editedAt === 'string' ? o.editedAt : undefined,
+    sheet: Array.isArray(o.sheet) && o.sheet.length === 2 && o.sheet.every((n) => typeof n === 'number' && isFinite(n) && n > 0) ? [o.sheet[0] as number, o.sheet[1] as number] : undefined,
+  };
+}
+
+/** Width and height of a sheet, in page units. */
+export interface SheetSize {
+  w: number;
+  h: number;
+}
+
+/** True when two sheet sizes differ by more than rounding. */
+export function sameSize(a: readonly [number, number], b: SheetSize): boolean {
+  return Math.abs(a[0] - b.w) <= Math.max(0.5, b.w * 0.002) && Math.abs(a[1] - b.h) <= Math.max(0.5, b.h * 0.002);
+}
+
+/**
+ * A markup measured on a sheet of another size, moved onto `to`: every point keeps its place
+ * relative to the edges of the paper, and line widths and lettering grow or shrink with it.
+ */
+export function rescaleMarkup(m: Markup, to: SheetSize): Markup {
+  if (!m.sheet || sameSize(m.sheet, to)) return m.sheet ? m : { ...m, sheet: [round1(to.w), round1(to.h)] };
+  const sx = to.w / m.sheet[0];
+  const sy = to.h / m.sheet[1];
+  return {
+    ...m,
+    pts: m.pts.map((v, i) => round1(v * (i % 2 === 0 ? sx : sy))),
+    size: Math.max(0.01, round2(m.size * Math.sqrt(sx * sy))),
+    sheet: [round1(to.w), round1(to.h)],
+    resized: true,
   };
 }
 
 const parsed = new WeakMap<object, Markup | null>();
 
-/** The markups saved on a drawing (record.markups). Anything that isn't a markup is left out. */
-export function readMarkups(value: unknown): Markup[] {
+const fitted = new WeakMap<Markup, { key: string; m: Markup }>();
+
+/**
+ * The markups saved on a drawing (record.markups). Anything that isn't a markup is left out.
+ * With `sheet` (the size of the sheet now showing), markups made on a sheet of another size are
+ * scaled onto this one and marked `resized`.
+ */
+export function readMarkups(value: unknown, sheet?: SheetSize | null): Markup[] {
   if (!Array.isArray(value)) return [];
   const out: Markup[] = [];
+  const key = sheet ? `${sheet.w}x${sheet.h}` : '';
   for (const v of value) {
     if (!v || typeof v !== 'object') continue;
     // The same stored object always gives the same Markup, so drawing caches keyed on it stay warm.
@@ -118,17 +161,31 @@ export function readMarkups(value: unknown): Markup[] {
       m = parseMarkup(v);
       parsed.set(v as object, m);
     }
-    if (m) out.push(m);
+    if (!m) continue;
+    if (sheet && m.sheet && !sameSize(m.sheet, sheet)) {
+      let hit = fitted.get(m);
+      if (!hit || hit.key !== key) {
+        hit = { key, m: rescaleMarkup(m, sheet) };
+        fitted.set(m, hit);
+      }
+      m = hit.m;
+    }
+    out.push(m);
   }
   return out;
 }
 
-/** The shape handed to the store's upsertMarkup: the markup itself, without empty fields. */
-export function toStored(m: Markup): StoredMarkup {
+/**
+ * The shape handed to the store's upsertMarkup: the markup itself, without empty fields.
+ * `sheet` is the size of the sheet its coordinates are measured on (the one showing now).
+ */
+export function toStored(m: Markup, sheet?: SheetSize | null): StoredMarkup {
   const out: StoredMarkup = { id: m.id, kind: m.kind, color: m.color, size: m.size, pts: m.pts, by: m.by, at: m.at };
   if (m.text !== undefined) out.text = m.text;
   if (m.num !== undefined) out.num = m.num;
   if (m.editedAt) out.editedAt = m.editedAt;
+  const size = sheet ? ([round1(sheet.w), round1(sheet.h)] as [number, number]) : m.sheet;
+  if (size) out.sheet = size;
   return out;
 }
 

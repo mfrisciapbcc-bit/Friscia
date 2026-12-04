@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../../lib/store';
-import { readMarkups, toStored, type Markup } from '../../lib/markup';
+import { readMarkups, toStored, type Markup, type SheetSize } from '../../lib/markup';
 import type { ID } from '../../lib/types';
 
 /**
@@ -38,13 +38,19 @@ export interface MarkupSession {
   canRedo: boolean;
 }
 
-export function useMarkupSession(drawingId: ID, stored: unknown): MarkupSession {
+/**
+ * `sheet` is the size of the sheet showing (null until it has loaded). Markups made on a sheet of
+ * another size are scaled onto it, and every markup saved from here is measured on it.
+ */
+export function useMarkupSession(drawingId: ID, stored: unknown, sheet: SheetSize | null): MarkupSession {
   const store = useStore();
   const storeRef = useRef(store);
   storeRef.current = store;
   const team = !!store.team;
+  const sheetRef = useRef(sheet);
+  sheetRef.current = sheet;
 
-  const saved = useMemo(() => readMarkups(stored), [stored]);
+  const saved = useMemo(() => readMarkups(stored, sheet), [stored, sheet]);
   const held = useRef(new Map<ID, { m: Markup | null; until: number }>());
   const [tick, setTick] = useState(0);
   const timer = useRef(0);
@@ -72,14 +78,16 @@ export function useMarkupSession(drawingId: ID, stored: unknown): MarkupSession 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const apply = useCallback(
-    (id: ID, m: Markup | null) => {
+    (id: ID, given: Markup | null) => {
+      // Once changed here, a markup scaled from a sheet of another size is saved as measured on this one.
+      const m = given?.resized ? { ...given, resized: false } : given;
       if (team) {
         held.current.set(id, { m, until: Date.now() + HOLD_MS });
         setTick((t) => t + 1);
         window.clearTimeout(timer.current);
         timer.current = window.setTimeout(() => setTick((t) => t + 1), HOLD_MS + 50);
       }
-      if (m) storeRef.current.upsertMarkup(drawingId, toStored(m));
+      if (m) storeRef.current.upsertMarkup(drawingId, toStored(m, sheetRef.current));
       else storeRef.current.removeMarkup(drawingId, id);
     },
     [drawingId, team],

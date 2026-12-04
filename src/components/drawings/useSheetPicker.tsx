@@ -6,6 +6,7 @@ import { TEAM_MODE } from '../../lib/backend';
 import { deleteFile, putFile } from '../../lib/attachments';
 import { fmtBytes } from '../../lib/format';
 import { forgetSheetFile, isCancelled, openSheetBlob, sheetErrorText, sheetKindOf, type RenderJob, type SheetFile } from '../../lib/pdf';
+import { readMarkups, toStored, type SheetSize } from '../../lib/markup';
 import { Button, Modal } from '../ui';
 import { findSheetPage } from './readSheets';
 import { fileInUse, isSheetType, MAX_SHEET_BYTES, SHEET_ACCEPT, sheetFileOf } from './sheetFile';
@@ -79,8 +80,14 @@ function PagePreview({ opened, page }: { opened: SheetFile; page: number }) {
   );
 }
 
-export function useSheetPicker(record: ToolRecord): SheetPicker {
+/**
+ * `sheetSize` tells the size of the sheet showing now, when there is one. Markups are measured on
+ * the sheet they were drawn on, so when the new file is another size they can be scaled onto it.
+ */
+export function useSheetPicker(record: ToolRecord, sheetSize?: () => SheetSize | null): SheetPicker {
   const store = useStore();
+  const sizeRef = useRef(sheetSize);
+  sizeRef.current = sheetSize;
   const storeRef = useRef(store);
   storeRef.current = store;
   const recordRef = useRef(record);
@@ -115,6 +122,10 @@ export function useSheetPicker(record: ToolRecord): SheetPicker {
       try {
         const ref = await putFile(file);
         const s = storeRef.current;
+        // Markups that don't yet say which sheet they were measured on are stamped with the one
+        // showing, so they can follow the new sheet if it is a different size.
+        const size = old ? sizeRef.current?.() : null;
+        if (size) for (const m of readMarkups(recordRef.current.markups)) if (!m.sheet) s.upsertMarkup(rec.id, toStored(m, size));
         s.updateRecord('drawings', rec.id, { sheetFile: ref, sheetPage: page });
         s.addComment('drawings', rec.id, old ? `Replaced the sheet file with ${file.name}` : `Added the sheet file ${file.name}`, 'event');
         if (old && old.id !== ref.id && !fileInUse(s.data, old.id, rec.id)) {

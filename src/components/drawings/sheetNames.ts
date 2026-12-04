@@ -54,13 +54,22 @@ const PREFIX_DISCIPLINE: Record<string, string> = {
   FS: 'Fire Protection',
   FA: 'Electrical',
   LS: 'Landscape',
+  // Sketches (SK-3) come from any discipline, so they say nothing about which one.
+  SK: 'General',
 };
 
-/** Discipline from the letters a sheet number starts with (A-101 is Architectural). Empty when there is no telling. */
+/**
+ * Discipline from the letters a sheet number starts with (A-101 is Architectural). A two-letter
+ * prefix is a discipline letter and a modifier (AD demolition, MP piping, EP power), so it follows
+ * its first letter unless it is listed above. Longer prefixes that aren't listed say nothing.
+ * Empty when there is no telling.
+ */
 export function guessDiscipline(sheetNumber: string): string {
   const prefix = /^[A-Za-z]+/.exec(sheetNumber.trim())?.[0]?.toUpperCase() ?? '';
   if (!prefix) return '';
-  return PREFIX_DISCIPLINE[prefix] ?? PREFIX_DISCIPLINE[prefix[0]!] ?? '';
+  const known = PREFIX_DISCIPLINE[prefix];
+  if (known !== undefined) return known;
+  return prefix.length <= 2 ? (PREFIX_DISCIPLINE[prefix[0]!] ?? '') : '';
 }
 
 export interface NameGuess {
@@ -80,7 +89,13 @@ const tidy = (s: string) =>
 
 /** "A-101 First Floor Plan.pdf", "A101_FIRST-FLOOR-PLAN_Rev2.pdf", "S2.1 - Framing Plan.pdf" … */
 export function parseFileName(fileName: string): NameGuess {
-  const base = fileName.replace(/\.[A-Za-z0-9]{2,5}$/, '').replace(/[–—]/g, '-').trim();
+  const base = fileName
+    .replace(/\.[A-Za-z0-9]{2,5}$/, '')
+    .replace(/[–—]/g, '-')
+    .trim()
+    // What a browser or a file manager adds to a second copy: "A-101 Plan (1)", "A-101 Plan - Copy (2)".
+    .replace(/(?:\s*-\s*copy)?(?:\s*\(\d{1,3}\))+$|\s*-\s*copy$/i, '')
+    .trim();
   let rest = base;
   let revision = '';
   const rev = /(?:^|[\s_\-.(])(?:rev(?:ision)?[\s._\-]?(\d{1,3}|[A-Za-z])|r[._\-]?(\d{1,3}))\)?$/i.exec(rest);

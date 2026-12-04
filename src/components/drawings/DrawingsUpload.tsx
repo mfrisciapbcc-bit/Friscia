@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CircleAlert, CircleCheck, FileText, LoaderCircle, Plus, Upload, X } from 'lucide-react';
+import { CircleAlert, CircleCheck, FileText, LoaderCircle, Plus, TriangleAlert, Upload, X } from 'lucide-react';
 import type { AttachmentRef, Project, ToolRecord } from '../../lib/types';
 import { useStore } from '../../lib/store';
 import { TEAM_MODE } from '../../lib/backend';
 import { deleteFile, putFile } from '../../lib/attachments';
 import { fmtBytes, plural, todayISO, uid } from '../../lib/format';
 import { getTool } from '../../lib/tools';
+import { readMarkups } from '../../lib/markup';
 import { Button, Modal, ProgressBar, cx } from '../ui';
 import type { SheetRead } from './readSheets';
 import { fileInUse, isSheetType, MAX_SHEET_BYTES, SHEET_ACCEPT, sheetFileOf } from './sheetFile';
@@ -33,8 +34,19 @@ interface Picked {
   message: string;
 }
 
-/** What happens to a sheet: a new drawing, the PDF for a drawing already in the log, or nothing. */
-type Action = 'new' | 'skip' | `attach:${string}`;
+/**
+ * What happens to a sheet: a new drawing; the PDF for a drawing already in the log (attach, or
+ * replace when that drawing already has one); a new revision of a drawing in the log, which
+ * then becomes Superseded; or nothing.
+ */
+type Action = 'new' | 'skip' | `attach:${string}` | `revise:${string}`;
+
+/** The fields of a row as they were read from the file, before anybody changed them. */
+interface Read {
+  title: string;
+  discipline: string;
+  revision: string;
+}
 
 interface Row {
   key: string;
@@ -44,6 +56,9 @@ interface Row {
   title: string;
   discipline: string;
   revision: string;
+  read: Read;
+  /** Fields the person typed or picked themselves: they are left alone when the action changes. */
+  touched: Partial<Record<keyof Read, true>>;
   /** False when no sheet number could be read and one was made up from the file name. */
   sure: boolean;
   action: Action;
@@ -54,24 +69,55 @@ interface Row {
 
 const FALLBACK_DISCIPLINES = ['General', 'Civil', 'Architectural', 'Structural', 'Mechanical', 'Electrical', 'Plumbing', 'Fire Protection', 'Landscape'];
 
-const targetOf = (a: Action) => (a.startsWith('attach:') ? a.slice(7) : '');
+const targetOf = (a: Action) => (a.startsWith('attach:') || a.startsWith('revise:') ? a.slice(7) : '');
+const modeOf = (a: Action): 'new' | 'skip' | 'attach' | 'revise' => (a.startsWith('attach:') ? 'attach' : a.startsWith('revise:') ? 'revise' : a === 'skip' ? 'skip' : 'new');
+const str = (v: unknown) => (v == null ? '' : String(v));
+const revText = (v: unknown) => str(v).trim() || '—';
+const sameRev = (a: string, b: string) => a.trim().toUpperCase() === b.trim().toUpperCase();
+
+/** The revision after this one: 2 after 1, C after B. Empty when there is no telling. */
+function nextRevision(rev: string): string {
+  const t = rev.trim();
+  if (/^\d{1,4}$/.test(t)) return String(Number(t) + 1);
+  if (/^[A-Ya-y]$/.test(t)) return String.fromCharCode(t.toUpperCase().charCodeAt(0) + 1);
+  return '';
+}
 
 /**
- * The drawing in the log a PDF most likely belongs to: the current revision of that sheet.
- * Superseded revisions are offered in the list but never assumed.
+ * What a sheet whose number is already in the log does by default. A drawing that is listed but
+ * has no PDF yet gets this one. A sheet that already has its PDF is never overwritten: this one
+ * comes in as its next revision, and the drawing that was current stays in the log as Superseded,
+ * with its own PDF and markups. Superseded and void drawings are offered in the list but never assumed.
  */
-function bestMatch(list: ToolRecord[] | undefined, taken?: Set<string>): ToolRecord | undefined {
-  if (!list?.length) return undefined;
+function defaultAction(list: ToolRecord[] | undefined, taken?: Set<string>): Action {
+  if (!list?.length) return 'new';
   const current = list.filter((r) => r.status === 'Current');
   const pool = (current.length ? current : list).filter((r) => !taken?.has(r.id));
-  return pool.find((r) => !sheetFileOf(r)) ?? pool[0];
+  const empty = pool.find((r) => !sheetFileOf(r));
+  if (empty) return `attach:${empty.id}`;
+  const live = pool.find((r) => r.status === 'Current');
+  return live ? `revise:${live.id}` : 'new';
 }
 
-function describe(r: ToolRecord, several: boolean): string {
-  const num = String(r.sheetNumber ?? '');
-  const which = several ? `, rev ${String(r.revision ?? '') || '—'}${r.status && r.status !== 'Current' ? ` (${String(r.status).toLowerCase()})` : ''}` : '';
-  return sheetFileOf(r) ? `Replace PDF on existing ${num}${which}` : `Attach to existing ${num}${which}`;
+/** A row set to an action, with the fields nobody has touched filled to suit it. */
+function settle(r: Row, action: Action, target: ToolRecord | undefined): Row {
+  const mode = modeOf(action);
+  const next: Row = { ...r, action };
+  if (!r.touched.revision) {
+    next.revision = r.read.revision || (target && mode === 'revise' ? nextRevision(str(target.revision)) : target && mode === 'attach' ? str(target.revision) : '');
+  }
+  // A new revision keeps the name and discipline the log already uses for that sheet.
+  if (!r.touched.title) next.title = mode === 'revise' && target && str(target.title).trim() ? str(target.title) : r.read.title;
+  if (!r.touched.discipline) next.discipline = mode === 'revise' && target && str(target.discipline) ? str(target.discipline) : r.read.discipline;
+  return next;
 }
+
+function label(r: ToolRecord): string {
+  const status = r.status && r.status !== 'Current' ? ` (${String(r.status).toLowerCase()})` : '';
+  return `${str(r.sheetNumber)} rev ${revText(r.revision)}${status}`;
+}
+
+const markupCount = (r: ToolRecord) => readMarkups(r.markups).length;
 
 /**
  * For a one-sheet file whose name didn't give a number the log knows: does the name start with
@@ -184,7 +230,7 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
   const [issueDate, setIssueDate] = useState(todayISO);
   const [stage, setStage] = useState<'collect' | 'saving' | 'done'>('collect');
   const [progress, setProgress] = useState({ name: '', index: 0, count: 0, bytesDone: 0, bytesTotal: 1 });
-  const [result, setResult] = useState({ created: 0, attached: 0 });
+  const [result, setResult] = useState({ created: 0, revised: 0, attached: 0 });
   const [leaving, setLeaving] = useState(false);
   const [showProblems, setShowProblems] = useState(false);
 
@@ -229,6 +275,12 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
   }, [store.data.records.drawings, project.id]);
   const existingRef = useRef(existing);
   existingRef.current = existing;
+  const find = useMemo(() => {
+    const byId = new Map((store.data.records.drawings ?? []).map((r) => [r.id, r]));
+    return (id: string) => (id ? byId.get(id) : undefined);
+  }, [store.data.records.drawings]);
+  const findRef = useRef(find);
+  findRef.current = find;
 
   const patchPicked = useCallback((key: string, patch: Partial<Picked>) => {
     if (alive.current) setPicked((list) => list.map((p) => (p.key === key ? { ...p, ...patch } : p)));
@@ -251,9 +303,25 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
           const claimed = new Set(rowsRef.current.map((r) => targetOf(r.action)).filter(Boolean));
           const fresh = read.sheets.map((s: SheetRead): Row => {
             if (read.pageCount === 1 && !(s.sure && existingRef.current(s.sheetNumber).length)) s = { ...s, ...fromLogNumber(p.file.name, existingRef.current) };
-            const match = s.sure ? bestMatch(existingRef.current(s.sheetNumber), claimed) : undefined;
-            if (match) claimed.add(match.id);
-            return { key: uid('s'), fileKey: p.key, page: s.page, sheetNumber: s.sheetNumber, title: s.title, discipline: s.discipline, revision: s.revision, sure: s.sure, action: match ? `attach:${match.id}` : 'new', chosen: false, saved: false };
+            const action = s.sure ? defaultAction(existingRef.current(s.sheetNumber), claimed) : 'new';
+            const target = targetOf(action);
+            if (target) claimed.add(target);
+            const row: Row = {
+              key: uid('s'),
+              fileKey: p.key,
+              page: s.page,
+              sheetNumber: s.sheetNumber,
+              title: s.title,
+              discipline: s.discipline,
+              revision: s.revision,
+              read: { title: s.title, discipline: s.discipline, revision: s.revision },
+              touched: {},
+              sure: s.sure,
+              action,
+              chosen: false,
+              saved: false,
+            };
+            return settle(row, action, findRef.current(target));
           });
           rowsRef.current = [...rowsRef.current, ...fresh];
           setRows((list) => [...list, ...fresh]);
@@ -311,25 +379,27 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
     setRows((list) => list.filter((r) => r.fileKey !== key));
   };
 
-  const editRow = (key: string, patch: Partial<Row>) => {
+  /** A field typed or picked in the review list. */
+  const editField = (key: string, field: 'title' | 'discipline' | 'revision', value: string) =>
+    setRows((list) => list.map((r) => (r.key === key ? { ...r, [field]: value, touched: { ...r.touched, [field]: true } } : r)));
+
+  const chooseAction = (key: string, action: Action) => setRows((list) => list.map((r) => (r.key === key ? settle({ ...r, chosen: true }, action, find(targetOf(action))) : r)));
+
+  const editNumber = (key: string, sheetNumber: string) => {
     setRows((list) =>
       list.map((r) => {
-        if (r.key !== key) return r;
-        const next = { ...r, ...patch };
-        if (patch.sheetNumber !== undefined && patch.sheetNumber !== r.sheetNumber) {
-          next.sure = true;
-          // The discipline follows the sheet number until the person picks one themselves.
-          const was = guessDiscipline(r.sheetNumber) || 'General';
-          if (r.discipline === was) next.discipline = guessDiscipline(next.sheetNumber) || r.discipline;
-          const options = existing(next.sheetNumber);
-          if (!r.chosen || (targetOf(r.action) && !options.some((o) => o.id === targetOf(r.action)))) {
-            const taken = new Set(list.filter((x) => x.key !== key).map((x) => targetOf(x.action)).filter(Boolean));
-            const match = bestMatch(options, taken);
-            next.action = match ? `attach:${match.id}` : r.action === 'skip' ? 'skip' : 'new';
-            next.chosen = false;
-          }
+        if (r.key !== key || sheetNumber === r.sheetNumber) return r;
+        // The discipline follows the sheet number until the person picks one themselves.
+        const next: Row = { ...r, sheetNumber, sure: true, read: { ...r.read, discipline: guessDiscipline(sheetNumber) || r.read.discipline } };
+        const options = existing(sheetNumber);
+        let action = r.action;
+        if (!r.chosen || (targetOf(r.action) && !options.some((o) => o.id === targetOf(r.action)))) {
+          const taken = new Set(list.filter((x) => x.key !== key).map((x) => targetOf(x.action)).filter(Boolean));
+          const match = defaultAction(options, taken);
+          action = match !== 'new' ? match : r.action === 'skip' ? 'skip' : 'new';
+          next.chosen = false;
         }
-        return next;
+        return settle(next, action, find(targetOf(action)));
       }),
     );
   };
@@ -339,7 +409,7 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
   const { problems, hints, counts } = useMemo(() => {
     const problems = new Map<string, string>();
     const hints = new Map<string, string>();
-    const counts = { create: 0, attach: 0, skip: 0 };
+    const counts = { create: 0, revise: 0, attach: 0, skip: 0 };
     const newKeys = new Map<string, number>();
     const targets = new Map<string, number>();
     for (const r of rows) {
@@ -353,9 +423,36 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
         continue;
       }
       const t = targetOf(r.action);
-      if (t) {
-        counts.attach++;
-        if ((targets.get(t) ?? 0) > 1) problems.set(r.key, 'Two sheets in this upload are set to go on the same drawing. Change one of them.');
+      const target = find(t);
+      if (t && target) {
+        const mode = modeOf(r.action);
+        const num = str(target.sheetNumber);
+        const marks = markupCount(target);
+        const rev = r.revision.trim();
+        const oldRev = str(target.revision).trim();
+        if (mode === 'revise') counts.revise++;
+        else counts.attach++;
+        if ((targets.get(t) ?? 0) > 1) problems.set(r.key, `Two sheets in this upload are set to go on ${num}. Change one of them.`);
+        else if (mode === 'revise' && !rev) problems.set(r.key, 'Enter the revision of this new sheet.');
+        else if (mode === 'revise' && sameRev(rev, oldRev)) problems.set(r.key, `${num} is already at rev ${oldRev}. Enter the new revision, or choose what to do with this sheet.`);
+        else if (mode === 'revise' && !r.title.trim()) problems.set(r.key, 'Enter a title.');
+        if (mode === 'revise') {
+          hints.set(r.key, `Adds rev ${rev || '—'} as the current ${num}. Rev ${revText(oldRev)} stays in the log marked Superseded, with its PDF${marks ? ` and its ${plural(marks, 'markup')}` : ''}.`);
+        } else if (sheetFileOf(target)) {
+          const revNote = rev && !sameRev(rev, oldRev) ? ` The drawing becomes rev ${rev}.` : '';
+          hints.set(
+            r.key,
+            `The PDF now on ${num} rev ${revText(oldRev)} is swapped for this one and deleted.${
+              marks === 1
+                ? ' Its markup stays on the drawing and is scaled to the new sheet if that is a different size: check it afterwards.'
+                : marks
+                  ? ` Its ${marks} markups stay on the drawing and are scaled to the new sheet if that is a different size: check them afterwards.`
+                  : ''
+            }${revNote} To keep the old PDF, choose New revision instead.`,
+          );
+        } else if (rev && !sameRev(rev, oldRev)) {
+          hints.set(r.key, `${num} is in the log as rev ${revText(oldRev)}. It becomes rev ${rev}.`);
+        }
         continue;
       }
       counts.create++;
@@ -367,10 +464,10 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
       else if (existing(r.sheetNumber).length) hints.set(r.key, `${r.sheetNumber.trim()} is already in the drawing log. This adds a second drawing with that number.`);
     }
     return { problems, hints, counts };
-  }, [rows, existing]);
+  }, [rows, existing, find]);
 
   const stillReading = picked.some((p) => p.state === 'waiting' || p.state === 'reading');
-  const toSave = counts.create + counts.attach;
+  const toSave = counts.create + counts.revise + counts.attach;
   const canSave = stage === 'collect' && !stillReading && toSave > 0;
 
   /* ---------- saving ---------- */
@@ -388,7 +485,7 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
     const files = pickedRef.current.filter((p) => (retry ? p.state === 'failed' : p.state === 'read') && pending(p));
     const bytesTotal = Math.max(1, files.reduce((n, p) => n + p.file.size, 0));
     let bytesDone = 0;
-    const tally = { ...(retry ? result : { created: 0, attached: 0 }) };
+    const tally = { ...(retry ? result : { created: 0, revised: 0, attached: 0 }) };
     const replaced = new Set<string>();
     const set = setName.trim();
 
@@ -414,14 +511,35 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
       for (const row of rowsRef.current) {
         if (row.fileKey !== p.key || row.action === 'skip' || row.saved) continue;
         const target = targetOf(row.action) ? (s.data.records.drawings ?? []).find((r) => r.id === targetOf(row.action)) : undefined;
-        if (target) {
+        const rev = row.revision.trim();
+        if (target && modeOf(row.action) === 'revise') {
+          // The new revision becomes the current sheet; the one it replaces stays in the log, PDF, markups and all.
+          s.createRecord('drawings', project.id, {
+            sheetNumber: str(target.sheetNumber) || row.sheetNumber.trim(),
+            title: row.title.trim() || str(target.title),
+            discipline: row.discipline || str(target.discipline),
+            revision: rev,
+            status: 'Current',
+            setName: set || str(target.setName),
+            issueDate,
+            notes: '',
+            sheetFile: ref,
+            sheetPage: row.page,
+          });
+          if (target.status === 'Current') s.updateRecord('drawings', target.id, { status: 'Superseded' });
+          s.addComment('drawings', target.id, `Superseded by rev ${rev} (${p.file.name})`, 'event');
+          tally.revised++;
+        } else if (target) {
           const old = sheetFileOf(target);
           const patch: Record<string, unknown> = { sheetFile: ref, sheetPage: row.page };
           // The set and date fill gaps on a drawing that is already logged; they never overwrite what it says.
           if (!target.setName && set) patch.setName = set;
           if (!target.issueDate && issueDate) patch.issueDate = issueDate;
+          const revChanged = !!rev && !sameRev(rev, str(target.revision));
+          if (revChanged) patch.revision = rev;
           s.updateRecord('drawings', target.id, patch);
-          s.addComment('drawings', target.id, old ? `Replaced the sheet file with ${p.file.name}` : `Added the sheet file ${p.file.name}`, 'event');
+          s.addComment('drawings', target.id, `${old ? `Replaced the sheet file with ${p.file.name}` : `Added the sheet file ${p.file.name}`}${revChanged ? `, now rev ${rev}` : ''}`, 'event');
+          // The person chose to replace it, and was told the old PDF goes.
           if (old && old.id !== ref.id) replaced.add(old.id);
           tally.attached++;
         } else {
@@ -430,7 +548,7 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
             sheetNumber: row.sheetNumber.trim(),
             title: row.title.trim() || row.sheetNumber.trim(),
             discipline: row.discipline,
-            revision: row.revision || '0',
+            revision: rev || '0',
             status: 'Current',
             setName: set,
             issueDate,
@@ -521,7 +639,14 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
         <>
           {rows.length > 0 && (
             <span className="mr-auto self-center text-[13.5px] text-ink-2" data-upload-summary>
-              {[counts.create ? `${plural(counts.create, 'new drawing')}` : '', counts.attach ? `${plural(counts.attach, 'PDF')} for drawings already in the log` : '', counts.skip ? `${counts.skip} skipped` : ''].filter(Boolean).join(' · ')}
+              {[
+                counts.create ? `${plural(counts.create, 'new drawing')}` : '',
+                counts.revise ? `${plural(counts.revise, 'new revision')}` : '',
+                counts.attach ? `${plural(counts.attach, 'PDF')} for drawings already in the log` : '',
+                counts.skip ? `${counts.skip} skipped` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
           )}
           <Button onClick={requestClose}>Cancel</Button>
@@ -613,30 +738,35 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
                 </header>
                 {mine.length > 0 && (
                   <div className="flex flex-col divide-y divide-line">
-                    <div className="hidden grid-cols-[36px_112px_minmax(0,1fr)_128px_222px] gap-2 px-3 py-1.5 text-[12.5px] font-semibold text-muted md:grid" aria-hidden>
-                      <span>Page</span>
-                      <span>Sheet number</span>
-                      <span>Title</span>
-                      <span>Discipline</span>
-                      <span>What will happen</span>
+                    <div className="gw-upload-row gw-upload-head px-3 py-1.5 text-[12.5px] font-semibold text-muted" aria-hidden>
+                      <span className="[grid-area:page]">Page</span>
+                      <span className="[grid-area:num]">Sheet number</span>
+                      <span className="[grid-area:rev]">Rev</span>
+                      <span className="[grid-area:title]">Title</span>
+                      <span className="[grid-area:disc]">Discipline</span>
+                      <span className="[grid-area:act]">What will happen</span>
                     </div>
                     {mine.map((r) => {
                       const target = targetOf(r.action);
+                      const mode = modeOf(r.action);
                       const options = existing(r.sheetNumber);
-                      const attached = target ? options.find((o) => o.id === target) : undefined;
+                      const goesOn = target ? options.find((o) => o.id === target) : undefined;
+                      // Attaching or replacing a PDF leaves the drawing's name as the log has it.
+                      const attached = mode === 'attach' ? goesOn : undefined;
                       const problem = showProblems ? problems.get(r.key) : undefined;
-                      const hint = r.action === 'new' ? hints.get(r.key) : undefined;
+                      const hint = hints.get(r.key);
+                      const replacing = !!attached && !!sheetFileOf(attached);
                       const skipped = r.action === 'skip';
                       const where = `page ${r.page} of ${p.file.name}`;
                       const caption = 'mb-0.5 block text-[12px] font-semibold text-muted md:hidden';
                       return (
-                        <div key={r.key} id={`upload-row-${r.key}`} className={cx('px-3 py-2', skipped && 'opacity-60')} data-upload-row>
-                          <div className="grid grid-cols-2 gap-2 md:grid-cols-[36px_112px_minmax(0,1fr)_128px_222px] md:items-center">
-                            <div className="order-1 col-span-2 text-[13px] font-semibold text-ink-2 tnum md:order-none md:col-span-1">
+                        <div key={r.key} id={`upload-row-${r.key}`} className={cx('px-3 py-2.5', skipped && 'opacity-60')} data-upload-row>
+                          <div className="gw-upload-row">
+                            <div className="text-[13px] font-semibold text-ink-2 tnum [grid-area:page]">
                               <span className="md:hidden">Page </span>
                               {r.page}
                             </div>
-                            <div className="order-2 md:order-none">
+                            <div className="min-w-0 [grid-area:num]">
                               <span className={caption} aria-hidden>
                                 Sheet number
                               </span>
@@ -646,41 +776,68 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
                                 aria-invalid={!!problem && !target}
                                 value={r.sheetNumber}
                                 disabled={skipped}
-                                onChange={(e) => editRow(r.key, { sheetNumber: e.target.value })}
+                                onChange={(e) => editNumber(r.key, e.target.value)}
                               />
                             </div>
-                            <div className="order-4 col-span-2 md:order-none md:col-span-1">
+                            <div className="min-w-0 [grid-area:rev]">
+                              <span className={caption} aria-hidden>
+                                Rev
+                              </span>
+                              <input
+                                className="input input-sm tnum disabled:bg-surface-2 disabled:text-muted"
+                                aria-label={`Revision, ${where}`}
+                                aria-invalid={!!problem && mode === 'revise' && (!r.revision.trim() || (!!goesOn && sameRev(r.revision, str(goesOn.revision))))}
+                                value={r.revision}
+                                placeholder={mode === 'new' ? '0' : undefined}
+                                disabled={skipped}
+                                onChange={(e) => editField(r.key, 'revision', e.target.value)}
+                              />
+                            </div>
+                            <div className="min-w-0 [grid-area:title]">
                               <span className={caption} aria-hidden>
                                 Title
                               </span>
                               <input
                                 className="input input-sm disabled:bg-surface-2 disabled:text-ink-2"
                                 aria-label={`Title, ${where}`}
-                                value={attached ? String(attached.title ?? '') : r.title}
+                                value={attached ? str(attached.title) : r.title}
                                 disabled={skipped || !!attached}
-                                title={attached ? 'The drawing already in the log keeps its title' : undefined}
-                                onChange={(e) => editRow(r.key, { title: e.target.value })}
+                                title={attached ? 'The drawing already in the log keeps its title' : r.title}
+                                onChange={(e) => editField(r.key, 'title', e.target.value)}
                               />
                             </div>
-                            <div className="order-3 md:order-none">
+                            <div className="min-w-0 [grid-area:disc]">
                               <span className={caption} aria-hidden>
                                 Discipline
                               </span>
-                              <select className="input input-sm disabled:bg-surface-2 disabled:text-ink-2" aria-label={`Discipline, ${where}`} value={attached ? String(attached.discipline ?? '') : r.discipline} disabled={skipped || !!attached} onChange={(e) => editRow(r.key, { discipline: e.target.value })}>
-                                {(attached && !disciplines.includes(String(attached.discipline ?? '')) ? [String(attached.discipline ?? ''), ...disciplines] : disciplines).map((d) => (
-                                  <option key={d}>{d}</option>
-                                ))}
+                              <select className="input input-sm disabled:bg-surface-2 disabled:text-ink-2" aria-label={`Discipline, ${where}`} value={attached ? str(attached.discipline) : r.discipline} disabled={skipped || !!attached} onChange={(e) => editField(r.key, 'discipline', e.target.value)}>
+                                {(() => {
+                                  const shown = attached ? str(attached.discipline) : r.discipline;
+                                  return (shown && !disciplines.includes(shown) ? [shown, ...disciplines] : disciplines).map((d) => <option key={d}>{d}</option>);
+                                })()}
                               </select>
                             </div>
-                            <div className="order-5 col-span-2 md:order-none md:col-span-1">
+                            <div className="min-w-0 [grid-area:act]">
                               <span className={caption} aria-hidden>
                                 What will happen
                               </span>
-                              <select className="input input-sm" aria-label={`What will happen, ${where}`} value={r.action} onChange={(e) => editRow(r.key, { action: e.target.value as Action, chosen: true })}>
+                              <select
+                                className={cx('input input-sm', replacing && 'border-hivis')}
+                                aria-label={`What will happen, ${where}`}
+                                value={r.action}
+                                onChange={(e) => chooseAction(r.key, e.target.value as Action)}
+                              >
                                 <option value="new">Add as a new drawing</option>
+                                {options
+                                  .filter((o) => o.status === 'Current')
+                                  .map((o) => (
+                                    <option key={`r${o.id}`} value={`revise:${o.id}`}>
+                                      New revision of {str(o.sheetNumber)} (rev {revText(o.revision)} becomes superseded)
+                                    </option>
+                                  ))}
                                 {options.map((o) => (
-                                  <option key={o.id} value={`attach:${o.id}`}>
-                                    {describe(o, options.length > 1)}
+                                  <option key={`a${o.id}`} value={`attach:${o.id}`}>
+                                    {sheetFileOf(o) ? `Replace the PDF on ${label(o)}` : `Attach to ${label(o)}, which has no PDF yet`}
                                   </option>
                                 ))}
                                 <option value="skip">Skip this sheet</option>
@@ -688,11 +845,16 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
                             </div>
                           </div>
                           {problem && (
-                            <p className="mt-1.5 flex items-start gap-1.5 text-[13px] font-semibold text-danger" role="alert">
+                            <p className="mt-1.5 flex items-start gap-1.5 text-[13px] font-semibold text-danger md:pl-12" role="alert">
                               <CircleAlert size={15} className="mt-0.5 shrink-0" /> {problem}
                             </p>
                           )}
-                          {!problem && hint && <p className="mt-1.5 text-[13px] text-ink-2">{hint}</p>}
+                          {!problem && hint && !skipped && (
+                            <p className={cx('mt-1.5 flex items-start gap-1.5 text-[13px] md:pl-12', replacing ? 'font-semibold text-ink' : 'text-ink-2')} data-upload-hint>
+                              {replacing && <TriangleAlert size={15} className="mt-0.5 shrink-0 text-ink-2" />}
+                              <span>{hint}</span>
+                            </p>
+                          )}
                         </div>
                       );
                     })}
@@ -738,9 +900,15 @@ function UploadDialog({ project, incoming, onTaken, onClose, dragging }: { proje
             <div className={cx('grid size-11 shrink-0 place-items-center rounded-full', failed.length ? 'bg-danger-soft text-danger' : 'bg-brand-soft text-brand')}>{failed.length ? <CircleAlert size={22} /> : <CircleCheck size={22} />}</div>
             <div>
               <div className="font-display text-[20px] font-bold" data-upload-result>
-                {result.created + result.attached === 0
+                {result.created + result.revised + result.attached === 0
                   ? 'Nothing was saved'
-                  : [result.created ? `${plural(result.created, 'drawing')} added` : '', result.attached ? `${plural(result.attached, 'PDF')} attached to drawings already in the log` : ''].filter(Boolean).join(', ')}
+                  : [
+                      result.created ? `${plural(result.created, 'drawing')} added` : '',
+                      result.revised ? `${plural(result.revised, 'new revision')} added` : '',
+                      result.attached ? `${plural(result.attached, 'PDF')} attached to drawings already in the log` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}
               </div>
               <p className="mt-0.5 text-[14.5px] text-ink-2">{failed.length ? 'Some files could not be uploaded. Everything else is saved.' : 'They are in the drawing log now. Open a sheet to view it and mark it up.'}</p>
             </div>

@@ -725,17 +725,37 @@ async function desktopFlow(browser) {
   await go(page, `#/p/p_library/drawings/${a101.id}`);
   await idle(page);
   const oldFile = (await drawing(page, a101.id)).sheetFile.id;
+  const drawnOn = await markupsOf(page, a101.id);
+  check('Every markup records the size of the sheet it was drawn on', drawnOn.length === n && drawnOn.every((m) => Array.isArray(m.sheet) && m.sheet[0] === SHEET.w && m.sheet[1] === SHEET.h), drawnOn.map((m) => m.sheet));
   await page.getByRole('button', { name: 'Sheet actions' }).click();
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('menuitem', { name: 'Replace PDF' }).click()]);
+  // The picture is 1200 x 800 pixels, where the PDF was 2592 x 1728 points: the same shape, a different size.
+  const PNG = { w: 1200, h: 800 };
   await chooser.setFiles(fixture(F.png));
   await until(async () => (await drawing(page, a101.id)).sheetFile.name === F.png, 8000);
   await idle(page);
   await sleep(300);
   ink = await sheetInk(page);
   const replaced = await drawing(page, a101.id);
-  check('Replace PDF swaps the file (a PNG works too) and keeps the markups', replaced.sheetFile.name === F.png && ink.dark > 500 && replaced.markups.length === n && (await geom(page)).shown === n, { file: replaced.sheetFile.name, dark: ink.dark });
+  check('Replace PDF swaps the file (a PNG works too)', replaced.sheetFile.name === F.png && ink.dark > 500 && replaced.markups.length === n && (await geom(page)).shown === n, { file: replaced.sheetFile.name, dark: ink.dark });
   check('The replaced file is removed from storage', await until(async () => !(await fileStored(page, oldFile)), 4000));
+  const notice = page.locator('[data-resized-notice]');
+  check('A sheet of a different size says its markups were scaled to fit', (await notice.isVisible()) && new RegExp(`${n} markups were made on a sheet of a different size`).test(await notice.innerText()), await notice.count());
+  // Where the rectangle sits on screen: scaled with the sheet, so it still frames the same part of the drawing.
+  const rectOld = drawnOn.find((m) => m.kind === 'rect');
+  const kx = PNG.w / SHEET.w;
+  const ky = PNG.h / SHEET.h;
+  const corner = await at(page, rectOld.pts[2] * kx, ((rectOld.pts[1] + rectOld.pts[3]) / 2) * ky, PNG.w);
+  const edge = await inkPixel(page, corner);
+  check('Markups follow the sheet: a rectangle is drawn where the same part of the new sheet is', edge[3] > 150, { edge, at: [rectOld.pts[2] * kx, ((rectOld.pts[1] + rectOld.pts[3]) / 2) * ky] });
   await shot(page, 'desktop-light-image-sheet.png');
+  await notice.getByRole('button', { name: 'Keep them here' }).click();
+  const kept = await saved(page, a101.id, (r) => (r.markups || []).every((m) => m.sheet && m.sheet[0] === PNG.w));
+  const moved = drawnOn.every((m) => {
+    const k = (kept.markups || []).find((x) => x.id === m.id);
+    return k && k.pts.length === m.pts.length && k.pts.every((v, i) => near(v, m.pts[i] * (i % 2 ? ky : kx), 0.11)) && k.pts.every((v, i) => v >= -20 && v <= (i % 2 ? PNG.h : PNG.w) + 20);
+  });
+  check('Keeping them saves every markup at its place on the new sheet, for everybody', kept.markups.length === n && moved && !(await notice.count()), kept.markups && kept.markups.map((m) => [m.kind, m.pts.slice(0, 4)]));
 
   /* a PDF with several pages on one drawing */
   const a201 = await bySheet(page, 'A-201');
@@ -890,12 +910,27 @@ const uploadRows = (page) =>
         number: r.querySelector('input[aria-label^="Sheet number"]').value,
         title: r.querySelector('input[aria-label^="Title"]').value,
         discipline: r.querySelector('select[aria-label^="Discipline"]').value,
+        revision: r.querySelector('input[aria-label^="Revision"]').value,
         action: action.value,
         actionText: action.selectedOptions[0].textContent,
         where: r.querySelector('input[aria-label^="Sheet number"]').getAttribute('aria-label'),
       };
     }),
   );
+/** Titles and actions in the review list whose words don't fit the box they are shown in. */
+const clippedInReview = (page) =>
+  page.evaluate(() => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const out = [];
+    for (const el of document.querySelectorAll('[data-upload-row] input[aria-label^="Title"], [data-upload-row] select')) {
+      const cs = getComputedStyle(el);
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const text = el.tagName === 'SELECT' ? el.selectedOptions[0].textContent : el.value;
+      const room = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      if (ctx.measureText(text).width > room + 0.5) out.push(text);
+    }
+    return out;
+  });
 const readyToSave = (page) => page.waitForFunction(() => /Save \d+ sheet/.test((document.querySelector('[role="dialog"]') || {}).textContent || ''), null, { timeout: 60000 });
 
 async function uploadFlow(browser) {
@@ -934,7 +969,7 @@ async function uploadFlow(browser) {
   check('Discipline is guessed from the sheet number prefix', setRows.map((r) => r.discipline).join() === 'General,Architectural,Architectural,Structural,Mechanical,Electrical,Fire Protection', setRows.map((r) => r.discipline));
   check(
     'A sheet whose number is already in the log defaults to attaching its PDF to that drawing',
-    setRows[0].action.startsWith('attach:') && setRows[1].action === `attach:${before.find((r) => r.sheetNumber === 'A-101' && r.status === 'Current').id}` && setRows[2].action.startsWith('attach:') && setRows[3].action === 'new' && /existing G-001/.test(setRows[0].actionText),
+    setRows[0].action.startsWith('attach:') && setRows[1].action === `attach:${before.find((r) => r.sheetNumber === 'A-101' && r.status === 'Current').id}` && setRows[2].action.startsWith('attach:') && setRows[3].action === 'new' && /^Attach to G-001 rev .*which has no PDF yet$/.test(setRows[0].actionText),
     setRows.map((r) => r.actionText),
   );
   const byFile = (name) => rows.find((r) => r.where.includes(name));
@@ -947,6 +982,8 @@ async function uploadFlow(browser) {
   const text = (await dialog.innerText()).replace(/\s+/g, ' ');
   check('Files that cannot be read are reported and the rest carry on', /damaged\.pdf.*damaged or isn't really a PDF/.test(text) && /notes\.txt.*Not a PDF, PNG or JPEG/.test(text) && rows.length === 11, rows.length);
   await shot(page, 'desktop-light-upload-review.png');
+  const clipped = await clippedInReview(page);
+  check('On a desktop screen every title, discipline and action in the review list can be read in full', clipped.length === 0, clipped);
 
   // Two sheets numbered A-101 / A101 would both be new: saving is held until that is sorted out.
   await dialog.getByRole('button', { name: /^Save \d+ sheets?$/ }).click();
@@ -1034,6 +1071,76 @@ async function uploadFlow(browser) {
   await dialog.locator('[data-upload-result]').waitFor({ timeout: 60000 });
   await dialog.getByRole('button', { name: 'Done' }).click();
   check('Closing the dialog with unsaved sheets asks before throwing them away', asks && (await until(async () => !!(await bySheet(page, 'S-501')).sheetFile, 5000)));
+
+  /* a new revision of a sheet that already has its PDF and markups */
+  const a101 = await bySheet(page, 'A-101');
+  const a101File = a101.sheetFile.id;
+  const a101Count = (await readDrawings(page)).filter((r) => r.sheetNumber === 'A-101').length;
+  await go(page, `#/p/p_library/drawings/${a101.id}`);
+  await idle(page);
+  await tool(page, 'Rectangle');
+  await dragSheet(page, [600, 400], [900, 700]);
+  await saved(page, a101.id, (r) => (r.markups || []).length === 1);
+  await go(page, '#/p/p_library/drawings');
+  await page.getByRole('button', { name: 'Upload drawings' }).click();
+  await page.setInputFiles('input[aria-label="Drawing files"]', [fixture(F.single, 'A-101 First Floor Plan Rev 3 (1).pdf'), fixture(F.png, 'SK-3 Roof hatch sketch (1).png')]);
+  await readyToSave(page);
+  rows = await uploadRows(page);
+  const rev3 = rows.find((r) => r.where.includes('Rev 3')) || {};
+  const sk3 = rows.find((r) => r.where.includes('SK-3')) || {};
+  const choices = await dialog.locator('select[aria-label*="Rev 3"] option').allTextContents();
+  const revHint = await dialog.locator('[data-upload-row]').filter({ has: page.locator('select[aria-label*="Rev 3"]') }).locator('[data-upload-hint]').innerText().catch(() => '');
+  check(
+    'A sheet that already has its PDF comes in as a new revision by default, never over the PDF it has',
+    rev3.action === `revise:${a101.id}` && rev3.revision === '3' && rev3.title === a101.title && rev3.actionText === 'New revision of A-101 (rev 2 becomes superseded)' && choices.includes('Replace the PDF on A-101 rev 2'),
+    { rev3, choices },
+  );
+  check('The review says the old revision stays in the log with its PDF and markups', /Rev 2 stays in the log marked Superseded, with its PDF and its 1 markup/.test(revHint), revHint);
+  check("Sketches (SK) are filed under General, and a browser's copy number is left out of the title", sk3.number === 'SK-3' && sk3.discipline === 'General' && sk3.title === 'Roof hatch sketch' && sk3.action === 'new', sk3);
+  const clipped2 = await clippedInReview(page);
+  check('The revision and its action can be read in full', clipped2.length === 0, clipped2);
+  await shot(page, 'desktop-light-upload-revision.png');
+  await dialog.getByRole('button', { name: 'Save 2 sheets' }).click();
+  await dialog.locator('[data-upload-result]').waitFor({ timeout: 60000 });
+  const revResult = await dialog.locator('[data-upload-result]').innerText();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await until(async () => (await readDrawings(page)).filter((r) => r.sheetNumber === 'A-101').length === a101Count + 1, 8000);
+  const oldRev = await drawing(page, a101.id);
+  const newRev = await bySheet(page, 'A-101');
+  check(
+    'Saving adds the new revision as the current sheet and keeps the old one, its PDF and its markups, as Superseded',
+    /1 new revision added/.test(revResult) &&
+      oldRev.status === 'Superseded' &&
+      oldRev.revision === a101.revision &&
+      oldRev.sheetFile.id === a101File &&
+      oldRev.markups.length === 1 &&
+      newRev && newRev.id !== a101.id && newRev.revision === '3' && newRev.title === a101.title && newRev.sheetFile.name === 'A-101 First Floor Plan Rev 3 (1).pdf' && !(newRev.markups || []).length,
+    { revResult, old: [oldRev.status, oldRev.revision, oldRev.sheetFile && oldRev.sheetFile.name], fresh: newRev && [newRev.revision, newRev.sheetFile && newRev.sheetFile.name] },
+  );
+
+  // Replacing is still there for a PDF that was wrong, and it says what it does.
+  const rev3File = newRev.sheetFile.id;
+  await page.getByRole('button', { name: 'Upload drawings' }).click();
+  await page.setInputFiles('input[aria-label="Drawing files"]', [fixture(F.single, 'A-101 First Floor Plan Rev 4.pdf')]);
+  await readyToSave(page);
+  rows = await uploadRows(page);
+  const defaultRev4 = rows[0] && rows[0].action;
+  await dialog.locator('select[aria-label^="What will happen"]').selectOption(`attach:${newRev.id}`);
+  const replaceHint = await dialog.locator('[data-upload-hint]').innerText();
+  check(
+    'Choosing to replace the PDF says the old one is deleted, and takes the revision from the file',
+    defaultRev4 === `revise:${newRev.id}` && /The PDF now on A-101 rev 3 is swapped for this one and deleted\..*becomes rev 4/.test(replaceHint) && (await uploadRows(page))[0].revision === '4',
+    { defaultRev4, replaceHint },
+  );
+  await dialog.getByRole('button', { name: 'Save 1 sheet' }).click();
+  await dialog.locator('[data-upload-result]').waitFor({ timeout: 60000 });
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  const replacedRev = await saved(page, newRev.id, (r) => r.revision === '4');
+  check(
+    'Replacing updates the revision and the file, and leaves the superseded revision alone',
+    replacedRev.sheetFile.name === 'A-101 First Floor Plan Rev 4.pdf' && (await until(async () => !(await fileStored(page, rev3File)), 4000)) && (await drawing(page, a101.id)).sheetFile.id === a101File,
+    replacedRev.sheetFile,
+  );
 
   /* the right page of the set is shown */
   await go(page, `#/p/p_library/drawings/${s21.id}`);

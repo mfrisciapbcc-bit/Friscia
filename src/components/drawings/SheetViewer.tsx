@@ -7,9 +7,9 @@ import { useStore } from '../../lib/store';
 import { getTool } from '../../lib/tools';
 import { getFile } from '../../lib/attachments';
 import { downloadBlob } from '../../lib/csv';
-import { fmtDate, uid } from '../../lib/format';
+import { fmtDate, plural, uid } from '../../lib/format';
 import { acquireSheetFile, sheetErrorText, type SheetPage } from '../../lib/pdf';
-import { hasNote, keepOnSheet, kindLabel, moveMarkup, nextPinNumber, type Markup, type MarkupColor, type MarkupWeight } from '../../lib/markup';
+import { hasNote, keepOnSheet, kindLabel, moveMarkup, nextPinNumber, toStored, type Markup, type MarkupColor, type MarkupWeight, type SheetSize } from '../../lib/markup';
 import { StatusBadge } from '../values';
 import { Button, ConfirmButton, Toast, cx } from '../ui';
 import { canvasBlob, printPicture, releaseCanvas, renderMarkedUp } from './exportSheet';
@@ -138,17 +138,22 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
   storeRef.current = store;
   const navigate = useNavigate();
   const drawings = getTool('drawings')!;
-  const session = useMarkupSession(record.id, record.markups);
+  // The size of the sheet showing: markups are measured on it, and those made on a sheet of another size are scaled to it.
+  const [sheetSize, setSheetSize] = useState<SheetSize | null>(null);
+  const session = useMarkupSession(record.id, record.markups, sheetSize);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const { markups } = session;
   const rect = useMainRect();
   const wide = useMedia('(min-width: 768px)');
-  const picker = useSheetPicker(record);
+  const pageRef = useRef<SheetPage | null>(null);
+  const picker = useSheetPicker(record, () => {
+    const page = pageRef.current;
+    return page ? { w: page.width, h: page.height } : null;
+  });
 
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<SheetView | null>(null);
-  const pageRef = useRef<SheetPage | null>(null);
   const viewListeners = useRef(new Set<(info: ViewInfo) => void>()).current;
   const getView = useCallback(() => viewRef.current, []);
 
@@ -349,6 +354,7 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
       .then((page) => {
         if (dead) return;
         pageRef.current = page;
+        setSheetSize((cur) => (cur && cur.w === page.width && cur.h === page.height ? cur : { w: page.width, h: page.height }));
         view.setPage(page);
       })
       .catch((e) => {
@@ -563,6 +569,22 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
   const closePanel = useCallback(() => setPanelOpen(false), []);
   const clearToast = useCallback(() => setToast(''), []);
 
+  /* ---------- markups made on a sheet of another size ---------- */
+
+  const resized = useMemo(() => markups.filter((m) => m.resized), [markups]);
+  /** The scaled positions become the saved ones, for everybody. */
+  const keepResized = () => {
+    const sheet = sheetSize;
+    if (!sheet) return;
+    for (const m of resized) storeRef.current.upsertMarkup(record.id, toStored(m, sheet));
+    setToast(`${plural(resized.length, 'markup')} kept in place.`);
+  };
+  const removeResized = () => {
+    for (const m of resized) storeRef.current.removeMarkup(record.id, m.id);
+    setSelectedId(null);
+    setToast(`${plural(resized.length, 'markup')} deleted.`);
+  };
+
   const commentCount = record.comments.filter((c) => c.kind === 'comment').length;
   const status = picker.busy || working;
   const noteLabel = note ? (note.mode === 'new' ? (note.kind === 'pin' ? `Note for pin ${note.num ?? ''}`.trim() : 'Text note') : noteTarget?.kind === 'pin' ? `Note for pin ${noteTarget.num ?? ''}`.trim() : 'Text note') : '';
@@ -758,11 +780,30 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
             </div>
           )}
 
-          {(status || (hidden && markups.length > 0)) && (
+          {(status || (hidden && markups.length > 0) || (phase === 'ready' && resized.length > 0)) && (
             <div className="pointer-events-none absolute inset-x-0 top-3 z-10 flex flex-col items-center gap-2 px-3">
               {status && (
                 <div className="flex max-w-full items-center gap-2 rounded-lg border border-line bg-surface px-3.5 py-2 text-[14px] font-semibold text-ink shadow-md" role="status">
                   <LoaderCircle size={17} className="shrink-0 animate-spin" /> <span className="truncate">{status}</span>
+                </div>
+              )}
+              {phase === 'ready' && resized.length > 0 && !status && (
+                <div className="pointer-events-auto w-full max-w-xl rounded-lg border border-line-strong border-l-4 border-l-hivis bg-surface px-3.5 py-2.5 shadow-md" role="status" data-resized-notice>
+                  <div className="flex items-start gap-2">
+                    <TriangleAlert size={18} className="mt-0.5 shrink-0 text-ink-2" />
+                    <p className="text-[14px] text-ink">
+                      <span className="font-semibold">
+                        {resized.length === 1 ? '1 markup was' : `${resized.length} markups were`} made on a sheet of a different size.
+                      </span>{' '}
+                      {resized.length === 1 ? 'It has' : 'They have'} been scaled to fit this one. Check {resized.length === 1 ? 'it still points' : 'they still point'} at the right place.
+                    </p>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+                    <ConfirmButton size="sm" label={resized.length === 1 ? 'Delete it' : 'Delete them'} icon={<Trash2 size={14} />} prompt={`Delete ${plural(resized.length, 'markup')}?`} onConfirm={removeResized} />
+                    <Button size="sm" variant="primary" onClick={keepResized}>
+                      {resized.length === 1 ? 'Keep it here' : 'Keep them here'}
+                    </Button>
+                  </div>
                 </div>
               )}
               {hidden && markups.length > 0 && (

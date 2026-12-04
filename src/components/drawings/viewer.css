@@ -96,3 +96,33 @@
     object-fit: contain;
   }
 }
+
+/* One sheet in the upload review list. On a phone: number, discipline and revision side by side,
+   then the title, then what will happen. Wider: number, revision and title on one line, with the
+   discipline and what will happen under them, so titles and actions have room to be read in full. */
+.gw-upload-row {
+  display: grid;
+  gap: 0.5rem;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr) 3.75rem;
+  grid-template-areas:
+    "page page page"
+    "num disc rev"
+    "title title title"
+    "act act act";
+}
+.gw-upload-head {
+  display: none;
+}
+@media (min-width: 768px) {
+  .gw-upload-row {
+    grid-template-columns: 2.5rem 7.5rem 4rem minmax(0, 1fr);
+    grid-template-areas:
+      "page num rev title"
+      ". disc disc act";
+    align-items: center;
+  }
+  .gw-upload-head {
+    display: grid;
+    row-gap: 0;
+  }
+}
