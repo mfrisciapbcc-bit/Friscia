@@ -1,0 +1,55 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2592 1728] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 565 >>
+stream
+0 0 0 RG 6 w 36 36 2520 1656 re S 2140 36 m 2140 1692 l S 2140 300 m 2556 300 l S
+BT /F1 40 Tf 120 1560 Td (GENERAL NOTES - PLOTTED WITHOUT EMBEDDED FONTS) Tj ET
+BT /F1 22 Tf 120 1500 Td (1. ALL ANCHOR BOLTS 3/4" ) Tj /F2 22 Tf (\306) Tj /F1 22 Tf ( ASTM F1554 GRADE 36 U.N.O.) Tj ET
+BT /F1 22 Tf 120 1460 Td (2. TOLERANCE ) Tj /F2 22 Tf (\261) Tj /F1 22 Tf ( 1/8" IN 10 FT) Tj ET
+BT /F3 40 Tf 120 1380 Td <4E2D65875B57> Tj ET
+BT /F1 24 Tf 2170 260 Td (SHEET NUMBER) Tj ET
+BT /F1 110 Tf 2170 120 Td (X-901) Tj ET
+BT /F1 24 Tf 2170 360 Td (PLOTTER OUTPUT TEST) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [8 0 R] >>
+endobj
+8 0 obj
+<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /FontDescriptor 9 0 R /DW 1000 >>
+endobj
+9 0 obj
+<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000263 00000 n 
+0000000879 00000 n 
+0000000976 00000 n 
+0000001043 00000 n 
+0000001165 00000 n 
+0000001345 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+1517
+%%EOF
