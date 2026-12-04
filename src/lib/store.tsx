@@ -88,6 +88,8 @@ export interface StoreApi {
   syncError: string;
   dismissSyncError: () => void;
   refresh: () => Promise<void>;
+  /** Resolves once every change made so far has been sent to the server (at once in single-user mode). */
+  whenSaved: () => Promise<void>;
 }
 
 const StoreContext = createContext<StoreApi | null>(null);
@@ -245,10 +247,13 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   const afterLoad = useRef<(fresh: AppData) => void>(() => {});
 
   /* ----- local mode: persist to this browser ----- */
+  const unsaved = useRef<AppData | null>(null);
   useEffect(() => {
     if (TEAM_MODE) return;
+    unsaved.current = data;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
+      unsaved.current = null;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         setStorageOk(true);
@@ -258,6 +263,29 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     }, 250);
     return () => window.clearTimeout(saveTimer.current);
   }, [data]);
+
+  // The save above waits for a quiet quarter second, and a long run of changes (a big photo upload)
+  // keeps pushing it back. Closing or leaving the tab in the meantime must not lose that work.
+  useEffect(() => {
+    if (TEAM_MODE) return;
+    const saveNow = (e: Event) => {
+      const waiting = unsaved.current;
+      if (!waiting || (e.type === 'visibilitychange' && document.visibilityState !== 'hidden')) return;
+      unsaved.current = null;
+      window.clearTimeout(saveTimer.current);
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(waiting));
+      } catch {
+        // Storage is full; the next ordinary save reports it.
+      }
+    };
+    window.addEventListener('pagehide', saveNow);
+    document.addEventListener('visibilitychange', saveNow);
+    return () => {
+      window.removeEventListener('pagehide', saveNow);
+      document.removeEventListener('visibilitychange', saveNow);
+    };
+  }, []);
 
   /* ----- team mode: load, live updates, refresh on focus ----- */
   const refresh = useCallback(async () => {
@@ -378,6 +406,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       syncError,
       dismissSyncError: () => setSyncError(''),
       refresh,
+      whenSaved: () => queue.current.then(() => undefined),
       updateSettings: (patch) => {
         if (team) {
           // Who you are comes from your sign-in; only the company name is shared.
