@@ -25,9 +25,9 @@ import type { StoreApi } from '../lib/store';
 import { companyById, contactById } from '../lib/store';
 import { getTool, recordIdent } from '../lib/tools';
 import { prepareChange, type ChangeName, type ChangePreview } from './changes';
-import { ToolError, projectLabel, type Json, type World } from './data';
+import { ToolError, findProject, findRecord, findTool, projectLabel, type Json, type World } from './data';
 import { SYSTEM } from './instructions';
-import { writeMeta } from './meta';
+import { CHAT_KEY, forgetChats, writeMeta } from './meta';
 import { loadAiSettings, relayUrl } from './settings';
 import { API_TOOLS, activityLine, checkInput, isChangeName, isToolName, runRead } from './toolset';
 
@@ -128,7 +128,7 @@ const MAX_TOKENS = 32000;
 const MAX_ROUNDS = 30;
 const WARN_AT = 200_000;
 const FULL_AT = 900_000;
-const KEY = 'groundwork:assistant:chat:';
+const KEY = CHAT_KEY;
 
 const SYSTEM_BLOCKS = [{ type: 'text' as const, text: SYSTEM, cache_control: { type: 'ephemeral' as const } }];
 
@@ -144,6 +144,26 @@ const FINGERPRINT = hash(SYSTEM + JSON.stringify(API_TOOLS));
 const DECLINED = 'The person chose "Don\'t do it", so this change was NOT made. Do not propose it again unless they ask. If it is not clear why, ask what they would like instead.';
 const SUPERSEDED = 'The person did not approve this change; they sent a new message instead, so it was NOT made. Read their new message and go from there.';
 const CUT_OFF = 'This call was not run because your reply was cut off before it was complete. Nothing was looked up or changed.';
+const NOT_RUN = 'This call was not run because your reply ended without waiting for its result. Nothing was looked up or changed.';
+
+/**
+ * The assistant's reply as it goes back into the history: exactly as it came, except after a
+ * server-side fallback part-way through. Then the reply holds what the declined model had started
+ * (thinking and tool calls) before the last `fallback` block, and the API asks for those to be left
+ * out (text stays, and the fallback block stays exactly where it was). Tool calls left out are never
+ * run and get no result. See the SDK's BetaFallbackBlockParam and the refusals-and-fallback guide.
+ */
+export function echoable(content: Message['content']): BlockParam[] {
+  let boundary = -1;
+  content.forEach((b, i) => {
+    if (b.type === 'fallback') boundary = i;
+  });
+  const blocks = content as unknown as BlockParam[];
+  if (boundary < 0) return [...blocks];
+  const keep = new Set(['text', 'fallback']);
+  // A server tool call is kept only with its result; this app uses no server tools, so any is left out.
+  return blocks.filter((b, i) => i >= boundary || keep.has(b.type));
+}
 
 let seq = 0;
 const newId = () => `m${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -196,9 +216,10 @@ export function explain(err: unknown, isAdmin: boolean): Explained {
       return { text: 'You are signed in, but you are not on this team yet, so the assistant is not available to you. Ask a team admin to add you.', actions: [], setup: true };
     }
     if (relay === 'daily_limit') {
-      const limit = typeof body.limit === 'number' ? ` of ${body.limit} requests` : '';
+      // The allowance is each person's own, not the team's, and every look-up uses one request.
+      const mine = typeof body.limit === 'number' ? `all ${body.limit} of your assistant requests` : 'all your assistant requests';
       return {
-        text: `The team has reached today's limit${limit} for the assistant. It resets tomorrow.${isAdmin ? ' You can raise the limit on the Team page.' : ''}`,
+        text: `You have used ${mine} for today. Each look-up the assistant makes counts as one. It resets tomorrow.${isAdmin ? " You can raise each person's daily limit on the Team page." : ''}`,
         actions: isAdmin ? ['team'] : [],
       };
     }
@@ -302,14 +323,10 @@ class Engine {
 
   private load(owner: string): void {
     this.abandon();
-    this.outdated = false;
-    this.c = blank(owner);
+    this.reset(owner);
     try {
       // A conversation belongs to one person. Anyone else's, left behind in this tab, is thrown away.
-      for (let i = sessionStorage.length - 1; i >= 0; i--) {
-        const k = sessionStorage.key(i);
-        if (k && k.startsWith(KEY) && k !== KEY + owner) sessionStorage.removeItem(k);
-      }
+      forgetChats(owner);
       const raw = sessionStorage.getItem(KEY + owner);
       const saved = raw ? (JSON.parse(raw) as Saved) : null;
       if (saved && saved.v === 1 && saved.owner === owner && Array.isArray(saved.history) && Array.isArray(saved.items)) {
@@ -356,6 +373,20 @@ class Engine {
     if (this.c.owner) writeMeta(this.c.owner, { active: this.c.items.length > 0, attention: this.c.status === 'waiting' });
   }
 
+  /**
+   * Start from nothing for `owner`: the conversation and everything shown around it. The words for
+   * screen readers, the setup notice and the allowance line belong to whoever was signed in, so
+   * they go too, and the setup check runs again for the new person.
+   */
+  private reset(owner: string): void {
+    this.c = blank(owner);
+    this.outdated = false;
+    this.announce = '';
+    this.banner = null;
+    this.allowance = '';
+    this.healthAt = 0;
+  }
+
   /** Drop whatever is in flight. The run notices the new epoch and leaves the conversation alone. */
   private abandon(): void {
     this.epoch++;
@@ -365,16 +396,30 @@ class Engine {
     this.stopping = false;
   }
 
-  /** The panel is going away (the person signed out). Stop talking to the AI service on their behalf. */
+  /**
+   * The panel is going away. Stop talking to the AI service on this person's behalf. If they signed
+   * out, nothing of theirs is left behind in this tab: not on screen, not for a screen reader, not
+   * in storage.
+   */
   detach(): void {
     if (this.running) this.stop();
     this.store = null;
+    const owner = this.c.owner;
+    void assistantAuth()
+      .catch(() => null)
+      .then((auth) => {
+        // Still signed in (the app is only reloading its data): keep the conversation for when the panel returns.
+        if (auth || this.store || this.c.owner !== owner) return;
+        this.abandon();
+        this.reset('');
+        forgetChats();
+        this.emit();
+      });
   }
 
   // ── Small helpers ─────────────────────────────────────────────────────────
 
-  private world(): World {
-    const s = this.store!;
+  private world(s: StoreApi = this.store!): World {
     return { data: s.data, userId: s.userId, today: todayISO(), ctx: s.ctx };
   }
 
@@ -502,16 +547,40 @@ class Engine {
     void this.checkSetup();
   }
 
-  /** What an approval card should say right now, from the item as it is at this moment. */
-  preview(item: ChangeItem): { preview: ChangePreview; stale: boolean } {
-    if (item.state !== 'pending' || !this.store) return { preview: item.preview, stale: false };
+  /**
+   * What an approval card should say right now, from the item as it is at this moment. The card
+   * passes the store it is being drawn with: the engine's own copy is only updated after a redraw,
+   * so a teammate's edit arriving in one update would otherwise be shown one step late.
+   */
+  preview(item: ChangeItem, store: StoreApi | null = this.store): { preview: ChangePreview; stale: boolean; gone: 'item' | 'project' | null } {
+    if (item.state !== 'pending' || !store) return { preview: item.preview, stale: false, gone: null };
+    const w = this.world(store);
     try {
-      return { preview: prepareChange(this.world(), item.name, item.input).preview, stale: false };
+      return { preview: prepareChange(w, item.name, item.input).preview, stale: false, gone: null };
     } catch {
       // The item was changed or deleted after this was proposed. Show what was proposed, marked as no longer possible.
-      return { preview: item.preview, stale: true };
+      return { preview: item.preview, stale: true, gone: this.gone(w, item) };
     }
   }
+
+  /** Whether what a waiting card is about has been deleted since it was proposed. */
+  private gone(w: World, item: ChangeItem): 'item' | 'project' | null {
+    const exists = (fn: () => unknown) => {
+      try {
+        fn();
+        return true;
+      } catch (e) {
+        // A name that now matches two things is not a deletion.
+        return !(e instanceof ToolError) || e.ambiguous;
+      }
+    };
+    const input = item.input;
+    if (item.name === 'update_item' || item.name === 'add_comment') {
+      if (!exists(() => findRecord(w.data, findTool(String(input.tool)), String(input.id)))) return 'item';
+    } else if (!exists(() => findProject(w.data, String(input.project)))) return 'project';
+    return null;
+  }
+
 
   decide(itemId: string, approve: boolean): void {
     if (this.c.status !== 'waiting' || this.running) return;
@@ -543,6 +612,7 @@ class Engine {
     if (!approve) {
       call.result = { content: DECLINED };
       this.patchItem(item.id, { state: 'declined', preview: this.preview(item).preview });
+      this.save();
       return;
     }
     try {
@@ -555,6 +625,10 @@ class Engine {
       const changed = e instanceof ToolError;
       call.result = { content: changed ? `This change could NOT be made, because things changed after you proposed it: ${e.message}` : 'The person approved this change, but the app could not save it. It was NOT made.', is_error: true };
       this.patchItem(item.id, { state: 'failed', reason: changed ? 'changed' : 'save' });
+    } finally {
+      // Saved at once, card by card: if the page is reloaded part-way through "Approve all", the
+      // cards come back as they really are, and a change already made is never offered again.
+      this.save();
     }
   }
 
@@ -698,8 +772,8 @@ class Engine {
 
   /** Decide what a finished response means. Returns 'again' when the loop should send the next request. */
   private handle(message: Message): 'again' | 'done' {
-    const content = [...message.content] as BlockParam[];
-    const uses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
+    const content = echoable(message.content);
+    const uses = content.filter((b): b is Anthropic.Beta.BetaToolUseBlockParam => b.type === 'tool_use');
 
     switch (message.stop_reason) {
       case 'refusal': {
@@ -741,10 +815,14 @@ class Engine {
     }
     // Exactly as it came: thinking blocks, text and tool calls, untouched and in order.
     this.c.history.push({ role: 'assistant', content });
-    if (!uses.length) {
+    if (message.stop_reason !== 'tool_use') {
+      // The reply is finished. A tool call in a reply that did not stop to wait for results is not
+      // run; it is answered as not run, so the conversation stays one the API will accept.
+      if (uses.length) this.pushUser(uses.map((u) => ({ type: 'tool_result' as const, tool_use_id: u.id, content: NOT_RUN, is_error: true })));
       this.announce = `Assistant: ${plain(textOf(message)).slice(0, 1200)}`;
       return 'done';
     }
+    if (!uses.length) return 'done';
 
     const w = this.world();
     const calls: Call[] = [];
@@ -772,7 +850,7 @@ class Engine {
       }
       const outcome = runRead(use.name, checked.input, w);
       call.result = { content: outcome.content, ...(outcome.ok ? {} : { is_error: true }) };
-      this.add({ id: newId(), kind: 'activity', text: activityLine(use.name, checked.input, w), ok: outcome.ok });
+      this.add({ id: newId(), kind: 'activity', text: activityLine(use.name, checked.input, w, outcome), ok: outcome.ok });
     }
 
     if (calls.every((x) => x.result)) {
@@ -828,14 +906,17 @@ class Engine {
 
   /** Ask the relay whether the assistant is ready, so a setup problem shows before the first question. */
   async checkSetup(): Promise<void> {
-    if (Date.now() - this.healthAt < 120_000) return;
+    if (!this.c.owner || Date.now() - this.healthAt < 120_000) return;
     this.healthAt = Date.now();
+    // The answer is only wanted for the person (and conversation) that asked for it.
+    const epoch = this.epoch;
     try {
       const auth = await assistantAuth();
       if (!auth) return;
       const Client = (await loadSdk()).default;
       const client = new Client({ baseURL: relayUrl(), authToken: auth.token, defaultHeaders: { apikey: auth.apikey }, dangerouslyAllowBrowser: true });
       const h = await client.get<{ member?: boolean; hasKey?: boolean; database?: boolean; limit?: number; usedToday?: number }>('/health', { maxRetries: 0 });
+      if (epoch !== this.epoch) return;
       const admin = this.isAdmin();
       this.allowance = '';
       if (h.member === false) this.banner = { text: 'You are signed in, but you are not on this team yet, so the assistant is not available to you. Ask a team admin to add you.', actions: [] };
@@ -844,11 +925,12 @@ class Engine {
       } else {
         this.banner = null;
         if (typeof h.limit === 'number' && typeof h.usedToday === 'number' && h.limit > 0) {
-          if (h.usedToday >= h.limit) this.allowance = `The team has used all ${h.limit} of today's assistant requests. It resets tomorrow.`;
-          else if (h.usedToday >= h.limit * 0.8) this.allowance = `${h.limit - h.usedToday} of the team's ${h.limit} assistant requests are left for today.`;
+          if (h.usedToday >= h.limit) this.allowance = `You have used all ${h.limit} of your assistant requests for today. It resets tomorrow.`;
+          else if (h.usedToday >= h.limit * 0.8) this.allowance = `You have ${h.limit - h.usedToday} of your ${h.limit} assistant requests left for today. Each look-up counts as one.`;
         }
       }
     } catch (err) {
+      if (epoch !== this.epoch) return;
       const said = explain(err, this.isAdmin());
       // Only a real setup problem is worth a banner. A hiccup on this check is not; the first question will tell.
       this.banner = said.setup ? { text: said.text, actions: said.actions.filter((a) => a === 'team') } : null;

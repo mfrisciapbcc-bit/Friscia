@@ -64,6 +64,9 @@ function events(spec) {
       out.push({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '', signature: '' } });
       if (b.thinking) out.push({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: b.thinking } });
       if (b.signature) out.push({ type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: b.signature } });
+    } else if (b.type === 'fallback') {
+      // A server-side fallback part-way through: an ordinary block with no deltas (see BetaFallbackBlock).
+      out.push({ type: 'content_block_start', index, content_block: { type: 'fallback', from: b.from, to: b.to, trigger: b.trigger } });
     } else if (b.type === 'tool_use') {
       out.push({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
       const json = b.rawJson !== undefined ? b.rawJson : JSON.stringify(b.input);
@@ -79,6 +82,7 @@ const frame = (e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 const toSse = (list) => list.map(frame).join('');
 const text = (t, extra = {}) => ({ blocks: [{ type: 'text', text: t }], ...extra });
 const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+const fallback = () => ({ type: 'fallback', from: { model: 'claude-opus-5-5' }, to: { model: 'claude-opus-5' }, trigger: { type: 'refusal', category: 'cyber' } });
 const relayError = (status, type, message, relay, extra = {}) => ({ error: { status, body: { type: 'error', error: { type, message }, relay, ...extra }, headers: { 'x-should-retry': 'false' } } });
 
 // ── The relay, as page.route sees it ────────────────────────────────────────
@@ -512,8 +516,10 @@ async function scenario(name, fn) {
     check('the card starts from the item as it is', /Status\s*Now\s*Open\s*New\s*Closed/.test(await read()), await read());
     await page.locator('select[aria-label="Change status"]').selectOption('Answered');
     check('the waiting card shows the item as it is at this moment, not as it was', await until(async () => /Status\s*Now\s*Answered\s*New\s*Closed/.test(await read())), await read());
+    // Let the app finish saving that change before the next one, as a person would.
+    await sleep(400);
     await page.locator('select[aria-label="Change status"]').selectOption('Closed');
-    check('a change that is no longer possible says so and cannot be approved', (await until(async () => /can no longer be done as written/.test(await read()))) && (await card.getByRole('button', { name: 'Approve', exact: true }).count()) === 0, await read());
+    check('a change that is no longer possible says so and cannot be approved', (await until(async () => /can no longer be done as written/.test(await read()))) && (await card.getByRole('button', { name: 'Approve', exact: true }).count()) === 0, `${await read()} | page shows ${await page.locator('select[aria-label="Change status"]').inputValue()}`);
     mock.queue.push(text('It is already closed.'));
     await card.getByRole('button', { name: 'OK' }).click();
     await settled(page, 2);
@@ -522,6 +528,50 @@ async function scenario(name, fn) {
     check('the card records that it was not done', (await card.getAttribute('data-state')) === 'failed' && /Not done\./.test(await read()), await read());
     await page.locator('select[aria-label="Change status"]').selectOption('Open');
     await page.waitForTimeout(200);
+  });
+
+  // ── 5c. A teammate in another tab changes, then deletes, the item a card is waiting on ──
+  await scenario('teammate edits', async () => {
+    await newChat(page);
+    mock.requests.length = 0;
+    await page.goto(`${BASE}/#/p/p_library/rfis`);
+    await page.waitForTimeout(250);
+    mock.queue.push({ blocks: [use('toolu_t1', 'create_item', { project: 'p_library', tool: 'rfis', fields: { subject: 'Teammate test RFI', question: 'Which hinge?', assigneeId: 'ct_arch' } })], stop_reason: 'tool_use' });
+    mock.queue.push(text('Created.'));
+    await ask(page, 'Create an RFI about hinges');
+    await cards(page).first().waitFor();
+    await cards(page).first().getByRole('button', { name: 'Approve', exact: true }).click();
+    await settled(page, 2);
+    const tid = JSON.parse(results(mock.requests[1])[0].content).created.id;
+    mock.queue.push({ blocks: [use('toolu_t2', 'update_item', { tool: 'rfis', id: tid, fields: { status: 'Closed' } })], stop_reason: 'tool_use' });
+    await ask(page, 'Close the hinge RFI');
+    await until(async () => (await cards(page).count()) === 2);
+    const card = cards(page).last();
+    const read = async () => (await card.textContent()).replace(/\s+/g, ' ');
+    check('the card starts from the item as it is', /Status\s*Now\s*Open\s*New\s*Closed/.test(await read()), await read());
+
+    // The teammate: another tab, signed in on its own, editing through the app's normal screens.
+    const other = await context.newPage();
+    watch(other);
+    await other.goto(BASE);
+    await other.waitForTimeout(300);
+    await signIn(other, 'admin@example.com', 'password123');
+    await other.goto(`${BASE}/#/p/p_library/rfis/${tid}`);
+    await other.locator('select[aria-label="Change status"]').waitFor();
+    await other.locator('select[aria-label="Change status"]').selectOption('Answered');
+    check("a teammate's change reaches this tab's page", await until(async () => (await page.locator('main').textContent()).includes('Teammate test RFI') && /Answered/.test(await page.locator('main tr', { hasText: 'Teammate test RFI' }).first().textContent())));
+    check("the waiting card shows a teammate's change as soon as it arrives", await until(async () => /Status\s*Now\s*Answered\s*New\s*Closed/.test(await read()), 4000), await read());
+    await other.getByRole('button', { name: /^Delete / }).click();
+    await other.getByRole('button', { name: 'Yes, delete' }).click();
+    check("the item is gone from this tab's page", await until(async () => !(await page.locator('main').textContent()).includes('Teammate test RFI')));
+    check('once the item is deleted the card says so and cannot be approved', (await until(async () => /has been deleted since this was proposed/.test(await read()), 4000)) && (await card.getByRole('button', { name: 'Approve', exact: true }).count()) === 0 && !/Now/.test(await read()), await read());
+    await shot(page, 'desktop-light-card-deleted');
+    await other.close();
+    mock.queue.push(text('That RFI was deleted.'));
+    await card.getByRole('button', { name: 'OK' }).click();
+    await settled(page, 4);
+    const res = results(mock.requests[3])[0];
+    check('the model is told a deleted item could not be changed', res.tool_use_id === 'toolu_t2' && res.is_error === true && /could NOT be made/.test(res.content), res.content);
   });
 
   // ── 6. Input the tools must refuse ──
@@ -554,7 +604,31 @@ async function scenario(name, fn) {
     check('an item that does not exist is reported', /There is no RFI with id/.test(res[5].content), res[5].content);
     check('a change that changes nothing is reported instead of shown', /Nothing to change/.test(res[6].content), res[6].content);
     check('an invalid proposal never becomes a card', (await cards(page).count()) === 0);
-    check('a failed look-up is shown quietly', (await panel(page).locator('[data-assistant="activity"]').allTextContents()).some((t) => /found nothing/.test(t)));
+    const lines = await panel(page).locator('[data-assistant="activity"]').allTextContents();
+    check('a failed look-up is shown quietly and says it could not, not that nothing was found', lines.includes('Could not find that RFI') && !lines.some((t) => /found nothing|r_does_not_exist/.test(t)), lines.join(' | '));
+
+    // Activity lines: a name that matches two projects, one that matches none, and a search that finds nothing
+    mock.requests.length = 0;
+    mock.queue.push({
+      blocks: [
+        use('toolu_f9', 'get_project', { project: 're' }),
+        use('toolu_f10', 'get_project', { project: 'p_no_such_project' }),
+        use('toolu_f11', 'search_items', { project: 'p_library', tool: 'rfis', text: 'zebra crossing unicorn' }),
+        use('toolu_f12', 'search_items', { project: 'p_no_such_project', tool: 'rfis' }),
+      ],
+      stop_reason: 'tool_use',
+    });
+    mock.queue.push(text('Which project do you mean?'));
+    await ask(page, 'How is re doing?');
+    await settled(page, 2);
+    const more = (await panel(page).locator('[data-assistant="activity"]').allTextContents()).slice(-4);
+    const res2 = results(mock.requests[1]);
+    check('the model is told when a name matches more than one project', res2[0].is_error === true && /More than one project matches/.test(res2[0].content), res2[0].content);
+    check('a name that matches two projects says so in the activity line', more[0] === 'Could not look up that project: more than one matched', more[0]);
+    check('a project that cannot be found is never printed as typed', more[1] === 'Could not look up that project' && !more.join(' ').includes('p_no_such_project'), more.join(' | '));
+    check('a search that matches nothing says it found none', /^Looked up RFIs mentioning "zebra crossing unicorn" on \S+ and found none$/.test(more[2]), more[2]);
+    check('a search on a project that cannot be found does not claim to search everywhere', more[3] === 'Could not look up RFIs on that project', more[3]);
+    await shot(page, 'desktop-light-activity');
   });
 
   // ── 7. Typing while a card waits counts as declining it ──
@@ -629,6 +703,56 @@ async function scenario(name, fn) {
     m = mock.requests[1].body.messages;
     check('a paused turn is sent back as it is so the model can carry on', m.length === 2 && m[1].role === 'assistant' && m[1].content[0].text === 'Still working on it.' && (await answers(page).last().textContent()).includes('And here is the rest.'));
 
+    // A server-side fallback part-way through a reply that had begun a change: the declined
+    // model's thinking and tool call are not run and not sent back; the fallback block stays put.
+    await newChat(page);
+    mock.requests.length = 0;
+    mock.queue.push({
+      blocks: [
+        { type: 'thinking', thinking: '', signature: 'SIG_PRE' },
+        { type: 'text', text: 'Let me ' },
+        use('t_pre', 'update_item', { tool: 'rfis', id: rfiId, fields: { priority: 'Low' } }),
+        fallback(),
+        { type: 'thinking', thinking: '', signature: 'SIG_POST' },
+        { type: 'text', text: 'I can tell you about that RFI instead.' },
+      ],
+      stop_reason: 'end_turn',
+    });
+    await ask(page, 'Lower the priority on this RFI');
+    await settled(page, 1);
+    check('a tool call from before a fallback is never shown for approval', (await cards(page).count()) === 0 && mock.requests.length === 1, `${await cards(page).count()} cards, ${mock.requests.length} requests`);
+    check('the answer from after the fallback is shown', (await answers(page).last().textContent()).includes('I can tell you about that RFI instead.'));
+    mock.queue.push(text('Sure.'));
+    await ask(page, 'Thanks');
+    await settled(page, 2);
+    m = mock.requests[1].body.messages;
+    check('a reply with a fallback goes back without the declined model\'s thinking and tool call, with the fallback block where it was', m.length === 3 && JSON.stringify(m[1].content.map((b) => b.type)) === JSON.stringify(['text', 'fallback', 'thinking', 'text']) && m[1].content[2].signature === 'SIG_POST' && m[1].content[1].to.model === 'claude-opus-5' && m[2].content.every((b) => b.type !== 'tool_result'), JSON.stringify(m.slice(1)).slice(0, 400));
+
+    // The same, when the reply after the fallback asks for a look-up of its own
+    mock.requests.length = 0;
+    mock.queue.push({
+      blocks: [{ type: 'thinking', thinking: '', signature: 'SIG_PRE2' }, use('t_pre2', 'list_projects', {}), fallback(), { type: 'thinking', thinking: '', signature: 'SIG_POST2' }, use('t_post2', 'find_people', { text: 'architect' })],
+      stop_reason: 'tool_use',
+    });
+    mock.queue.push(text('Found them.'));
+    await ask(page, 'Who is the architect?');
+    await settled(page, 2);
+    m = mock.requests[1].body.messages;
+    const lines = (await panel(page).locator('[data-assistant="activity"]').allTextContents());
+    check('only the look-up from after the fallback runs, and only it gets a result', results(mock.requests[1]).length === 1 && results(mock.requests[1])[0].tool_use_id === 't_post2' && !lines.includes('Looked at the list of projects') && JSON.stringify(m[m.length - 2].content.map((b) => b.type)) === JSON.stringify(['fallback', 'thinking', 'tool_use']), JSON.stringify(m.slice(-2)).slice(0, 400));
+
+    // A reply that ends with a tool call but does not stop to wait for it: not run, answered as not run
+    mock.requests.length = 0;
+    mock.queue.push({ blocks: [{ type: 'text', text: 'Here is a summary.' }, use('t_odd', 'list_projects', {})], stop_reason: 'end_turn' });
+    await ask(page, 'Summarize');
+    await settled(page, 1);
+    mock.queue.push(text('Anything else?'));
+    await ask(page, 'Good');
+    await settled(page, 2);
+    m = mock.requests[1].body.messages;
+    const tail = m[m.length - 1].content;
+    check('a tool call in a finished reply is not run, and is answered so the conversation stays valid', mock.requests.length === 2 && tail[0].type === 'tool_result' && tail[0].tool_use_id === 't_odd' && tail[0].is_error === true && /not run/.test(tail[0].content) && tail[tail.length - 1].text === 'Good', JSON.stringify(tail).slice(0, 300));
+
     // a long conversation: warned first, from the API's own token counts
     await newChat(page);
     mock.requests.length = 0;
@@ -666,7 +790,7 @@ async function scenario(name, fn) {
     const cases = [
       ['not signed in', relayError(401, 'authentication_error', 'Sign in to use the assistant.', 'not_signed_in'), /sign-in has expired.*Sign out and back in/, ['Try again', 'Sign out']],
       ['not on the team', relayError(403, 'permission_error', 'You are not on this team.', 'not_on_team'), /not on this team yet.*Ask a team admin to add you/, []],
-      ['daily limit', relayError(429, 'rate_limit_error', 'The team has used its requests for today.', 'daily_limit', { limit: 300, used: 300 }), /today's limit of 300 requests.*resets tomorrow.*raise the limit on the Team page/, ['Open the Team page']],
+      ['daily limit', relayError(429, 'rate_limit_error', 'You have used your requests for today.', 'daily_limit', { limit: 300, used: 300 }), /^You have used all 300 of your assistant requests for today\. Each look-up the assistant makes counts as one\. It resets tomorrow\. You can raise each person's daily limit on the Team page\.$/, ['Open the Team page']],
       ['not set up', relayError(503, 'api_error', 'The assistant is not set up.', 'not_set_up'), /not set up yet.*setup steps are on the Team page/, ['Open the Team page']],
       ['function not deployed (plain 404)', { error: { status: 404, body: { code: 'NOT_FOUND', message: 'Requested function was not found' } } }, /not set up yet.*setup steps are on the Team page/, ['Open the Team page']],
       ['AI key rejected', relayError(502, 'api_error', 'The AI key was not accepted.', 'key_rejected'), /did not accept the team's AI key.*Check the key on the Team page/, ['Open the Team page', 'Try again']],
@@ -684,7 +808,7 @@ async function scenario(name, fn) {
       await ask(page, `Question for: ${name}`);
       await settled(page, 1);
       await problems(page).last().waitFor({ timeout: 8000 }).catch(() => {});
-      const said = (await problems(page).count()) ? await problems(page).last().textContent() : '';
+      const said = (await problems(page).count()) ? (await problems(page).last().locator('p').first().textContent()).trim() : '';
       check(`error "${name}" is explained in plain words with a next step`, expected.test(said), said);
       check(`error "${name}" shows no code, status or raw error`, said.length > 0 && !/\b(4\d\d|5\d\d)\b|Error:|\{|\}|undefined|null|relay|invalid_request/.test(said), said);
       const shown = await problems(page).last().getByRole('button').allTextContents().catch(() => []);
@@ -926,6 +1050,39 @@ async function scenario(name, fn) {
     });
   });
 
+  // ── 11b. A reload part-way through "Approve all" ──
+  await scenario('reload during approve all', async () => {
+    await newChat(page);
+    mock.requests.length = 0;
+    const titles = [1, 2, 3, 4].map((n) => `Race check item ${n}`);
+    const inDb = () =>
+      page.evaluate((list) => {
+        const db = JSON.parse(localStorage.getItem('fake-supabase-db') || '{}');
+        const rows = (db.tables && db.tables.records) || [];
+        return list.map((t) => rows.filter((r) => JSON.stringify(r).includes(`"${t}"`)).length);
+      }, titles);
+    mock.queue.push({ blocks: titles.map((t, i) => use(`toolu_race${i}`, 'create_item', { project: 'p_library', tool: 'rfis', fields: { subject: t, question: 'Race?', assigneeId: 'ct_arch' } })), stop_reason: 'tool_use' });
+    await ask(page, 'Create four RFIs');
+    await until(async () => (await cards(page).count()) === 4);
+    await panel(page).getByRole('button', { name: 'Approve all' }).click();
+    await sleep(120);
+    await page.reload();
+    await panel(page).waitFor({ timeout: 10000 });
+    await cards(page).first().waitFor();
+    await sleep(400);
+    const states = await cards(page).evaluateAll((els) => els.map((e) => e.getAttribute('data-state')));
+    const made = await inDb();
+    check('after a reload part-way through "Approve all", the cards show what was really done', states.length === 4 && states.some((x) => x === 'approved') && states.some((x) => x === 'pending') && states.every((x, i) => (x === 'approved') === (made[i] === 1)), `cards ${states.join(',')} made ${made.join(',')}`);
+    mock.queue.push(text('All four are created.'));
+    const left = states.filter((x) => x === 'pending').length;
+    if (left > 1) await panel(page).getByRole('button', { name: 'Approve all' }).click();
+    else await cards(page).last().getByRole('button', { name: 'Approve', exact: true }).click();
+    await settled(page, 2);
+    check('approving the rest makes each item exactly once', JSON.stringify(await until(async () => ((await inDb()).every((n) => n >= 1) ? inDb() : null))) === JSON.stringify([1, 1, 1, 1]), JSON.stringify(await inDb()));
+    const res = results(mock.requests[1]);
+    check('all four results still go back together, each approved', res.length === 4 && res.every((r) => JSON.parse(r.content).approved === true), res.map((r) => r.content.slice(0, 40)).join(' | '));
+  });
+
   // ── 12. Keyboard only ──
   await scenario('keyboard', async () => {
     await newChat(page);
@@ -956,6 +1113,12 @@ async function scenario(name, fn) {
     await page.keyboard.press('Enter');
     await settled(page, 2);
     check('a change can be approved with the keyboard', JSON.parse(results(mock.requests[1])[0].content).approved === true && (await cards(page).first().getAttribute('data-state')) === 'approved');
+    const focused = await page.evaluate(() => (document.activeElement && document.activeElement.hasAttribute('data-outcome-for') ? document.activeElement.textContent.trim() : document.activeElement && document.activeElement.tagName));
+    check('after approving from the keyboard the focus moves to the outcome on the card, not to the page', focused === 'Approved and done', focused);
+    await page.keyboard.press('Escape');
+    check('Esc closes the panel after approving from the keyboard', await until(async () => !(await panel(page).isVisible().catch(() => false))));
+    await launcher(page).click();
+    await panel(page).waitFor();
     await box(page).focus();
     await page.keyboard.press('Shift+Tab');
     const ring = await page.evaluate(() => {
@@ -963,6 +1126,22 @@ async function scenario(name, fn) {
       return { inPanel: !!el.closest('[role="dialog"]'), outline: getComputedStyle(el).outlineStyle, width: parseFloat(getComputedStyle(el).outlineWidth) };
     });
     check('a control reached with the keyboard shows a visible outline', ring.inPanel && ring.outline !== 'none' && ring.width >= 2, JSON.stringify(ring));
+
+    // A notice's button goes away once pressed: the focus carries on in the text box, and Esc still closes.
+    expectingFailures = true;
+    mock.requests.length = 0;
+    mock.queue.push({ error: { status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }, headers: { 'x-should-retry': 'false' } } });
+    await ask(page, 'Are you busy?');
+    await settled(page, 1);
+    await problems(page).last().waitFor();
+    mock.queue.push(text('Not busy now.'));
+    await problems(page).last().getByRole('button', { name: 'Try again' }).focus();
+    await page.keyboard.press('Enter');
+    await settled(page, 2);
+    check('after "Try again" from the keyboard the focus is in the text box', await box(page).evaluate((el) => el === document.activeElement));
+    expectingFailures = false;
+    await page.keyboard.press('Escape');
+    check('Esc still closes the panel after a button was used and went away', await until(async () => !(await panel(page).isVisible().catch(() => false)) && (await page.evaluate(() => (document.activeElement && document.activeElement.getAttribute('aria-label')) || '')).startsWith('Open the assistant')));
   });
 
   // ── 13. Phone layout, then dark theme ──
@@ -1023,19 +1202,54 @@ async function scenario(name, fn) {
     await page.emulateMedia({ colorScheme: 'light' });
   });
 
+  // ── 13b. Between a phone and a wide screen ──
+  await scenario('drawer widths', async () => {
+    await page.goto(`${BASE}/#/p/p_library/rfis`);
+    for (const [w, want] of [[1024, 380], [820, 360]]) {
+      await page.setViewportSize({ width: w, height: 800 });
+      await openPanel(page);
+      await sleep(250);
+      const size = await panel(page).boundingBox();
+      const pad = await page.evaluate(() => document.body.style.paddingRight);
+      const account = await page.locator('header a[href="#/settings"]').boundingBox();
+      check(`at ${w}px wide the drawer is ${want}px and the page makes room for it`, size && Math.abs(size.width - want) < 2 && size.x + size.width >= w - 1 && pad === `${want}px` && (await panel(page).getAttribute('aria-modal')) === null, `${JSON.stringify(size)} ${pad}`);
+      check(`at ${w}px wide the account menu is not hidden behind the drawer`, account && account.x + account.width <= w - want, JSON.stringify(account));
+      check(`at ${w}px wide the page does not scroll sideways`, (await page.evaluate(() => document.documentElement.scrollWidth)) <= w);
+      await shot(page, `desktop-${w}-open`);
+    }
+    await page.setViewportSize({ width: 700, height: 800 });
+    await sleep(250);
+    const size = await panel(page).boundingBox();
+    check('below a tablet width the panel is a full-screen sheet', size && size.x === 0 && size.width === 700 && (await panel(page).getAttribute('aria-modal')) === 'true' && (await page.evaluate(() => document.body.style.paddingRight)) === '', JSON.stringify(size));
+    await page.setViewportSize({ width: 1360, height: 900 });
+    await sleep(150);
+  });
+
   // ── 14. Someone else signs in on the same tab ──
   await scenario('another person', async () => {
+    mock.health = { ...HEALTH, usedToday: 290 };
+    // "New chat" looks at the setup again (with the allowance); make sure there is a chat to start anew from.
+    await openPanel(page);
+    mock.queue.push(text('Warming up.'));
+    const before = mock.requests.length;
+    await ask(page, 'Warm up');
+    await settled(page, before + 1);
     await newChat(page);
     mock.requests.length = 0;
     mock.queue.push(text('This belongs to the admin only.'));
     await ask(page, 'A private admin question');
     await settled(page, 1);
+    const live = () => panel(page).locator('[aria-live="polite"]').textContent();
+    check('the finished answer is in the screen-reader announcement', (await live()).includes('This belongs to the admin only.'));
+    check("the allowance line counts this person's own requests", await panel(page).getByText('You have 10 of your 300 assistant requests left for today. Each look-up counts as one.').isVisible());
+    mock.health = HEALTH;
     await panel(page).getByRole('button', { name: 'Close the assistant' }).click();
     await page.goto(`${BASE}/#/settings`);
     await page.waitForTimeout(300);
     await page.getByRole('button', { name: 'Sign out' }).first().click();
     await page.waitForTimeout(500);
     check('the assistant is not offered when nobody is signed in', (await launcher(page).count()) === 0);
+    check("signing out removes the person's conversation from the tab at once", await until(() => page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('groundwork:assistant')).join() === ''), 3000), await page.evaluate(() => Object.keys(sessionStorage).join()));
     await page.getByRole('button', { name: 'Create an account' }).click();
     await page.fill('#login-name', 'Pam Member');
     await page.fill('#login-email', 'pm@example.com');
@@ -1049,6 +1263,8 @@ async function scenario(name, fn) {
     await panel(page).waitFor();
     await sleep(300);
     check('a different person on the same tab does not see the earlier conversation', (await answers(page).count()) === 0 && !(await panel(page).textContent()).includes('private admin question') && (await panel(page).getByText('Ask about your projects, or ask me to make a change for you.').isVisible()));
+    check("a screen reader is not read the earlier person's answer", !(await live()).includes('admin only'), await live());
+    check("the earlier person's allowance line does not carry over", !(await panel(page).textContent()).includes('of your 300'));
     check('the earlier person\'s conversation is removed from the tab', (await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('groundwork:assistant:chat:')).join())) === '');
 
     // The same errors, worded for someone who is not an admin
@@ -1058,7 +1274,7 @@ async function scenario(name, fn) {
       ['not set up', relayError(503, 'api_error', 'The assistant is not set up.', 'not_set_up'), /not set up yet\. Ask a team admin to finish setting it up\./],
       ['function not deployed (plain 404)', { error: { status: 404, body: 'Not Found' } }, /not set up yet\. Ask a team admin to finish setting it up\./],
       ['AI key rejected', relayError(502, 'api_error', 'The AI key was not accepted.', 'key_rejected'), /did not accept the team's AI key.*Ask a team admin to check the key on the Team page/],
-      ['daily limit', relayError(429, 'rate_limit_error', 'Limit reached.', 'daily_limit', { limit: 50, used: 50 }), /today's limit of 50 requests.*resets tomorrow\.$/],
+      ['daily limit', relayError(429, 'rate_limit_error', 'Limit reached.', 'daily_limit', { limit: 50, used: 50 }), /^You have used all 50 of your assistant requests for today\. Each look-up the assistant makes counts as one\. It resets tomorrow\.$/],
       ['out of credit', { error: { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API.' } }, headers: { 'x-should-retry': 'false' } } }, /out of credit.*Ask a team admin to top it up/],
     ];
     for (const [name, reply, expected] of cases) {
@@ -1095,6 +1311,47 @@ async function scenario(name, fn) {
     await shot(page, 'desktop-light-not-set-up');
     mock.health = HEALTH;
     expectingFailures = false;
+  });
+
+  // ── 15. The chat's code cannot be fetched (no signal, or a new version of the app was published) ──
+  await scenario('chat code cannot load', async () => {
+    const c = await context.newPage();
+    const seen = [];
+    c.on('pageerror', (e) => seen.push(`page error: ${e.message}`));
+    c.on('console', (m) => m.type() === 'error' && seen.push(`console error: ${m.text()}`));
+    let block = true;
+    await c.route(/\/assets\/AssistantPanel-[^/]*\.js$/, (route) => (block ? route.abort('internetdisconnected') : route.continue()));
+    await c.goto(BASE);
+    await c.waitForTimeout(300);
+    await signIn(c, 'admin@example.com', 'password123');
+    await c.goto(`${BASE}/#/p/p_library/rfis/new`);
+    const field = c.locator('main input[type="text"], main input:not([type])').first();
+    await field.waitFor();
+    await field.fill('Typed before the chat failed');
+    await launcher(c).click();
+    const failed = c.locator('[data-assistant="load-failed"]');
+    await failed.waitFor({ timeout: 8000 });
+    const said = (await failed.textContent()).replace(/\s+/g, ' ');
+    check('when the chat cannot be fetched it says so plainly, with a next step', said.includes('The assistant could not be opened.') && said.includes('Check your connection and try again.'), said);
+    check('the page behind stays, with what was being typed', (await field.inputValue()) === 'Typed before the chat failed' && (await c.locator('main').textContent()).length > 100);
+    check('"Try again" has the focus', await c.evaluate(() => (document.activeElement && document.activeElement.textContent.trim()) === 'Try again'));
+    await shot(c, 'desktop-light-load-failed');
+    check('a chat that failed to load is not remembered as open', await c.evaluate(() => !(JSON.parse(sessionStorage.getItem('groundwork:assistant:meta') || '{}').open)));
+    await c.keyboard.press('Escape');
+    check('Esc closes the message and the launcher comes back', await until(async () => (await launcher(c).isVisible().catch(() => false)) && !(await failed.isVisible().catch(() => false))));
+    await c.reload();
+    await launcher(c).waitFor({ timeout: 10000 });
+    await c.waitForTimeout(400);
+    check('after a reload it does not open again by itself', (await c.getByRole('dialog', { name: 'Assistant' }).count()) === 0);
+    await launcher(c).click();
+    await failed.waitFor({ timeout: 8000 });
+    block = false;
+    await c.getByRole('button', { name: 'Try again' }).click();
+    check('"Try again" fetches the chat again once it can', await until(() => panel(c).getByRole('textbox', { name: 'Message to the assistant' }).isVisible().catch(() => false), 8000));
+    check('once it has loaded it is remembered as open', await until(() => c.evaluate(() => JSON.parse(sessionStorage.getItem('groundwork:assistant:meta') || '{}').open === true)));
+    const unexpected = seen.filter((e) => !/AssistantPanel|Failed to load resource|dynamically imported module|ERR_INTERNET_DISCONNECTED/.test(e));
+    check('no errors other than the failed fetch itself', unexpected.length === 0, unexpected.join(' || '));
+    await c.close();
   });
 
   check('every scripted reply was used and no request went unanswered', leftovers === 0 && mock.unscripted === 0, `left over ${leftovers}, unscripted ${mock.unscripted}`);

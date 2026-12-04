@@ -170,17 +170,34 @@ export interface ToolOutcome {
   ok: boolean;
   /** What goes back to the model. */
   content: string;
+  /** The look-up worked and matched nothing at all. */
+  empty?: boolean;
+  /** It failed because a name matched more than one project, item or person. */
+  ambiguous?: boolean;
+}
+
+/** True when a look-up's result holds a total and every total is zero. */
+function isEmpty(result: Json): boolean {
+  const totals: unknown[] = [];
+  if ('total' in result) totals.push(result.total);
+  for (const key of ['people', 'companies']) {
+    const part = result[key];
+    if (part && typeof part === 'object' && 'total' in part) totals.push((part as Json).total);
+  }
+  return totals.length > 0 && totals.every((t) => t === 0);
 }
 
 export function runRead(name: ReadName, input: Json, w: World): ToolOutcome {
   try {
-    return { ok: true, content: JSON.stringify(readers[name](w, input as never)) };
+    const result = readers[name](w, input as never);
+    return { ok: true, content: JSON.stringify(result), empty: isEmpty(result) };
   } catch (e) {
-    if (e instanceof ToolError) return { ok: false, content: e.message };
+    if (e instanceof ToolError) return { ok: false, content: e.message, ambiguous: e.ambiguous };
     return { ok: false, content: 'That look-up failed inside the app. Try a different look-up, or tell the person you could not read this.' };
   }
 }
 
+/** A project as the person knows it, or '' when the reference does not single one out. Never the raw reference. */
 function projectName(w: World, ref: unknown): string {
   if (typeof ref !== 'string' || !ref) return '';
   try {
@@ -200,42 +217,70 @@ function toolName(ref: unknown): string {
   }
 }
 
-/** One quiet line for the conversation saying what was looked up, in the person's words. */
-export function activityLine(name: ReadName, input: Json, w: World): string {
+/**
+ * One quiet line for the conversation saying what was looked up, in the person's words. A look-up
+ * that failed says "Could not ..." (and why, when a name matched more than one thing); one that
+ * worked but matched nothing says so. A reference the app could not resolve is never printed as
+ * typed, because it may be an internal id.
+ */
+export function activityLine(name: ReadName, input: Json, w: World, outcome: ToolOutcome): string {
+  /** " on EC49", " on that project" when it could not be resolved, or `all` when no project was given. */
   const on = (ref: unknown, all = '') => {
+    if (typeof ref !== 'string' || !ref) return all;
     const p = projectName(w, ref);
-    return p ? ` on ${p}` : all;
+    return p ? ` on ${p}` : ' on that project';
   };
+  // [what was done, what could not be done, the words added when nothing matched]
+  let line: [string, string, string];
   switch (name) {
     case 'list_projects':
-      return 'Looked at the list of projects';
-    case 'get_project':
-      return `Looked up project ${projectName(w, input.project) || String(input.project ?? '')}`.trim();
+      line = ['Looked at the list of projects', 'Could not read the list of projects', ', but there are none yet'];
+      break;
+    case 'get_project': {
+      const p = projectName(w, input.project);
+      line = p ? [`Looked up project ${p}`, `Could not look up project ${p}`, ''] : ['Looked up a project', 'Could not look up that project', ''];
+      break;
+    }
     case 'search_items': {
       const bits: string[] = [];
       if (input.overdue) bits.push('overdue');
       if (input.state === 'open' || input.state === 'closed') bits.push(String(input.state));
       if (typeof input.status === 'string' && input.status) bits.push(`"${input.status}"`);
       bits.push(toolName(input.tool) || 'items');
-      let line = `Looked up ${bits.join(' ')}`;
-      if (typeof input.text === 'string' && input.text) line += ` mentioning "${input.text}"`;
-      if (typeof input.ball_in_court === 'string' && input.ball_in_court) line += input.ball_in_court.toLowerCase() === 'me' ? ' waiting on you' : ' waiting on one person';
-      return line + on(input.project, ' across all projects');
+      let what = bits.join(' ');
+      if (typeof input.text === 'string' && input.text) what += ` mentioning "${input.text}"`;
+      if (typeof input.ball_in_court === 'string' && input.ball_in_court) what += input.ball_in_court.toLowerCase() === 'me' ? ' waiting on you' : ' waiting on one person';
+      what += on(input.project, ' across all projects');
+      line = [`Looked up ${what}`, `Could not look up ${what}`, ' and found none'];
+      break;
     }
     case 'get_item': {
+      let tool: ReturnType<typeof findTool> | null = null;
       try {
-        const tool = findTool(String(input.tool));
+        tool = findTool(String(input.tool));
         const r = findRecord(w.data, tool, String(input.id));
-        return `Read ${recordIdent(tool, r)}${on(r.projectId)}`;
+        const what = `${recordIdent(tool, r)}${on(r.projectId)}`;
+        line = [`Read ${what}`, `Could not read ${what}`, ''];
       } catch {
-        return 'Tried to read an item';
+        const what = tool ? `that ${tool.singular}` : 'that item';
+        line = [`Read ${what}`, `Could not find ${what}`, ''];
       }
+      break;
     }
     case 'get_budget':
-      return `Looked up the budget${on(input.project)}`;
-    case 'get_schedule':
-      return `Looked up ${input.view === 'late' ? 'late schedule activities' : input.view === 'all' ? 'the schedule' : 'the schedule look-ahead'}${on(input.project)}`;
-    case 'find_people':
-      return typeof input.text === 'string' && input.text ? `Searched the directory for "${input.text}"${on(input.project)}` : `Looked at the directory${on(input.project)}`;
+      line = [`Looked up the budget${on(input.project)}`, `Could not look up the budget${on(input.project)}`, ''];
+      break;
+    case 'get_schedule': {
+      const what = `${input.view === 'late' ? 'late schedule activities' : input.view === 'all' ? 'the schedule' : 'the schedule look-ahead'}${on(input.project)}`;
+      line = [`Looked up ${what}`, `Could not look up ${what}`, input.view === 'late' ? ' and found none' : ', but there is nothing on it'];
+      break;
+    }
+    case 'find_people': {
+      const what = typeof input.text === 'string' && input.text ? `the directory for "${input.text}"${on(input.project)}` : `the directory${on(input.project)}`;
+      line = [`Searched ${what}`, `Could not search ${what}`, ' and found nobody'];
+      break;
+    }
   }
+  if (!outcome.ok) return outcome.ambiguous ? `${line[1]}: more than one matched` : line[1];
+  return outcome.empty && line[2] ? line[0] + line[2] : line[0];
 }

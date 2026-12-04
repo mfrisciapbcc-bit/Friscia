@@ -12,8 +12,19 @@ import type { AppData, Company, Contact, Project, ToolRecord } from '../lib/type
 import { computeBudget } from '../pages/BudgetPage';
 import { schedulePercent } from '../pages/SchedulePage';
 
-/** A problem the model can fix by calling again differently. The message goes back to it as an error result. */
-export class ToolError extends Error {}
+/**
+ * A problem the model can fix by calling again differently. The message goes back to it as an
+ * error result. `ambiguous` marks a name that matched more than one thing, so the activity line in
+ * the chat can say that rather than "could not".
+ */
+export class ToolError extends Error {
+  constructor(
+    message: string,
+    readonly ambiguous = false,
+  ) {
+    super(message);
+  }
+}
 
 /** What a tool call can see: the team's data as it is right now, and who is asking. */
 export interface World {
@@ -49,7 +60,7 @@ export function findProject(data: AppData, ref: string): Project {
   const partial = lq ? data.projects.filter((p) => lower(p.name).includes(lq) || lower(projectLabel(p)) === lq) : [];
   if (partial.length === 1) return partial[0];
   if (partial.length > 1) {
-    throw new ToolError(`More than one project matches "${ref}": ${partial.map((p) => `${projectLabel(p)} (id ${p.id})`).join('; ')}. Call again with the project id.`);
+    throw new ToolError(`More than one project matches "${ref}": ${partial.map((p) => `${projectLabel(p)} (id ${p.id})`).join('; ')}. Call again with the project id.`, true);
   }
   throw new ToolError(`No project matches "${ref}". Call list_projects to see every project and its id.`);
 }
@@ -71,7 +82,7 @@ export function findRecord(data: AppData, tool: ToolDef, id: string): ToolRecord
   const byNumber = list.filter((x) => lower(recordIdent(tool, x)) === lq);
   if (byNumber.length === 1) return byNumber[0];
   if (byNumber.length > 1) {
-    throw new ToolError(`${byNumber.length} ${tool.name} are numbered ${id}, one per project. Call search_items with the project to get the id of the one you mean.`);
+    throw new ToolError(`${byNumber.length} ${tool.name} are numbered ${id}, one per project. Call search_items with the project to get the id of the one you mean.`, true);
   }
   throw new ToolError(`There is no ${tool.singular} with id "${id}". It may have been deleted. Call search_items to find it and get its id.`);
 }
@@ -90,7 +101,7 @@ export function findContact(data: AppData, ref: string, me: string): Contact {
   const found = exact.length ? exact : lq ? data.contacts.filter((c) => lower(c.name).includes(lq)) : [];
   if (found.length === 1) return found[0];
   if (found.length > 1) {
-    throw new ToolError(`More than one person matches "${ref}": ${found.slice(0, 8).map((c) => `${c.name} at ${companyById(data, c.companyId)?.name ?? 'no company'} (id ${c.id})`).join('; ')}. Use the id.`);
+    throw new ToolError(`More than one person matches "${ref}": ${found.slice(0, 8).map((c) => `${c.name} at ${companyById(data, c.companyId)?.name ?? 'no company'} (id ${c.id})`).join('; ')}. Use the id.`, true);
   }
   throw new ToolError(`Nobody in the directory matches "${ref}". Call find_people to search the directory.`);
 }
@@ -104,7 +115,7 @@ export function findCompany(data: AppData, ref: string): Company {
   const found = exact.length ? exact : lq ? data.companies.filter((c) => lower(c.name).includes(lq)) : [];
   if (found.length === 1) return found[0];
   if (found.length > 1) {
-    throw new ToolError(`More than one company matches "${ref}": ${found.slice(0, 8).map((c) => `${c.name} (id ${c.id})`).join('; ')}. Use the id.`);
+    throw new ToolError(`More than one company matches "${ref}": ${found.slice(0, 8).map((c) => `${c.name} (id ${c.id})`).join('; ')}. Use the id.`, true);
   }
   throw new ToolError(`No company in the directory matches "${ref}". Call find_people with kind "companies" to search.`);
 }

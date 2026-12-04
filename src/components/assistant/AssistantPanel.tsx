@@ -2,11 +2,14 @@ import { ArrowUp, Check, CircleAlert, Info, Search, Sparkles, Square, SquarePen,
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { engine, type ChangeItem, type Item, type NoticeAction } from '../../assistant/engine';
-import { useStore } from '../../lib/store';
+import { useStore, type StoreApi } from '../../lib/store';
 import { getTool, nounLower, recordIdent } from '../../lib/tools';
 import type { AppData } from '../../lib/types';
 import { Button, cx } from '../ui';
 import { Markdown } from './Markdown';
+
+/** A phone, or a small tablet on its side: the panel covers the screen. Matches Tailwind's `md` breakpoint. */
+const PHONE = '(max-width: 767px)';
 
 function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
@@ -56,8 +59,13 @@ export default function AssistantPanel({ open, onClose }: Props) {
   const view = useSyncExternalStore(engine.subscribe, engine.getView);
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const phone = useMedia('(max-width: 639px)');
-  const roomy = useMedia('(min-width: 1280px)');
+  // Below a tablet's width the panel is a full-screen sheet. From there up it is a drawer beside the
+  // page, a little narrower on smaller screens, and the page always makes room for it so nothing
+  // (the account menu, the right-hand columns of a list) is hidden behind it.
+  const phone = useMedia(PHONE);
+  const large = useMedia('(min-width: 1024px)');
+  const wide = useMedia('(min-width: 1280px)');
+  const drawerWidth = wide ? 420 : large ? 380 : 360;
   const [draft, setDraft] = useState('');
   const [frame, setFrame] = useState<{ top: number; height: number } | null>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -69,24 +77,27 @@ export default function AssistantPanel({ open, onClose }: Props) {
   useEffect(() => {
     engine.attach(store);
   });
-  // Unmounted means the person signed out: stop anything still in flight for them.
+  // Unmounted: stop anything still in flight, and if the person signed out, forget their conversation.
   useEffect(() => () => engine.detach(), []);
 
+  const owner = store.team?.email ?? '';
   useEffect(() => {
     if (!open) return;
     void engine.checkSetup();
-    box.current?.focus();
+  }, [open, owner]);
+  useEffect(() => {
+    if (open) box.current?.focus();
   }, [open]);
 
-  // On a wide screen the page makes room for the panel so nothing is hidden behind it.
+  // Beside the page, the page makes room for the panel so nothing is hidden behind it.
   useEffect(() => {
-    if (!open || !roomy) return;
+    if (!open || phone) return;
     const before = document.body.style.paddingRight;
-    document.body.style.paddingRight = '420px';
+    document.body.style.paddingRight = `${drawerWidth}px`;
     return () => {
       document.body.style.paddingRight = before;
     };
-  }, [open, roomy]);
+  }, [open, phone, drawerWidth]);
 
   // On a phone the panel is the whole screen. Follow the visible area so the on-screen keyboard
   // never covers the text box, and keep the page behind from scrolling.
@@ -137,26 +148,61 @@ export default function AssistantPanel({ open, onClose }: Props) {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [draft, open]);
 
+  /**
+   * Where the keyboard focus goes after a button that is about to disappear: a decided card's
+   * outcome, or the text box. Without this the focus falls to the page and the person loses their
+   * place (and Esc, which only works from inside the panel, stops closing it).
+   */
+  const focusNext = useRef<{ card: string } | 'box' | null>(null);
+  // On a touch screen, putting the focus in the text box would pop up the keyboard unasked.
+  const lastInput = useRef<string>('mouse');
+  const focusBox = useCallback(() => {
+    const target = box.current ?? panel.current?.querySelector<HTMLElement>('[data-assistant="blocked"] button');
+    target?.focus();
+  }, []);
+  useLayoutEffect(() => {
+    const want = focusNext.current;
+    if (!want || !open) return;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (want === 'box') {
+      focusNext.current = null;
+      if (lost && lastInput.current !== 'touch') focusBox();
+      return;
+    }
+    const outcome = panel.current?.querySelector<HTMLElement>(`[data-outcome-for="${want.card}"]`);
+    if (!outcome) return;
+    focusNext.current = null;
+    if (lost) outcome.focus();
+  });
+  const decided = useCallback((card: string) => {
+    focusNext.current = { card };
+  }, []);
+
   const openLink = useCallback(
     (to: string) => {
       navigate(to);
       // On a phone the panel covers the page, so step aside to show it. The conversation is kept.
-      if (window.matchMedia('(max-width: 639px)').matches) onClose(false);
+      if (window.matchMedia(PHONE).matches) onClose(false);
     },
     [navigate, onClose],
   );
 
   const act = useCallback(
     (action: NoticeAction) => {
+      if (action === 'retry' || action === 'continue' || action === 'new') {
+        // The notice and its buttons go away; carry on from the text box.
+        focusNext.current = 'box';
+        stick.current = true;
+      }
       if (action === 'retry') engine.retry();
       else if (action === 'continue') engine.send('Please carry on from where you stopped.', pathname);
       else if (action === 'new') {
         engine.newChat();
-        box.current?.focus();
+        focusBox();
       } else if (action === 'team') openLink('/team');
       else if (action === 'signout') store.team?.signOut();
     },
-    [openLink, pathname, store.team],
+    [focusBox, openLink, pathname, store.team],
   );
 
   const suggestions = useMemo(() => starters(store.data, pathname), [store.data, pathname]);
@@ -172,8 +218,21 @@ export default function AssistantPanel({ open, onClose }: Props) {
   const submit = (text: string) => {
     if (!text.trim() || working || blocked) return;
     stick.current = true;
+    // A starter question's button goes away once asked.
+    focusNext.current = 'box';
     engine.send(text, pathname);
     setDraft('');
+  };
+  const stop = () => {
+    // The Stop button turns back into Send.
+    focusNext.current = 'box';
+    engine.stop();
+  };
+  const approveAll = () => {
+    // Focus goes to the last card's outcome, next to the answer that follows.
+    const last = pending[pending.length - 1];
+    if (last) decided(last.id);
+    void engine.approveAll();
   };
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -208,8 +267,10 @@ export default function AssistantPanel({ open, onClose }: Props) {
       aria-modal={phone ? true : undefined}
       aria-label="Assistant"
       onKeyDown={trapTab}
+      onKeyDownCapture={() => (lastInput.current = 'keyboard')}
+      onPointerDownCapture={(e) => (lastInput.current = e.pointerType)}
       style={phone && frame ? { top: frame.top, height: frame.height, bottom: 'auto' } : undefined}
-      className="no-print fixed inset-0 z-[45] flex flex-col bg-surface text-[15px] text-ink shadow-xl sm:left-auto sm:w-[420px] sm:border-l sm:border-line-strong"
+      className="no-print fixed inset-0 z-[45] flex flex-col bg-surface text-[15px] text-ink shadow-xl md:left-auto md:w-[360px] md:border-l md:border-line-strong lg:w-[380px] xl:w-[420px]"
     >
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2 pl-4" style={{ marginTop: phone ? 'env(safe-area-inset-top, 0px)' : undefined }}>
         <Sparkles size={18} className="text-brand" aria-hidden />
@@ -265,7 +326,7 @@ export default function AssistantPanel({ open, onClose }: Props) {
           <ol className="flex flex-col gap-3">
             {view.items.map((it, i) => (
               <li key={it.id} className={it.kind === 'user' ? 'flex justify-end' : undefined}>
-                <Row item={it} isLast={i === view.items.length - 1 && !working} onOpen={openLink} onAct={act} />
+                <Row item={it} isLast={i === view.items.length - 1 && !working} store={store} onOpen={openLink} onAct={act} onDecided={decided} />
               </li>
             ))}
             {working && !answering && (
@@ -285,7 +346,7 @@ export default function AssistantPanel({ open, onClose }: Props) {
       {pending.length > 1 && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-surface-2 px-4 py-2.5 text-[14px]">
           <span className="text-ink-2">{pending.length} changes are waiting for you.</span>
-          <Button size="sm" variant="primary" icon={<Check size={15} aria-hidden />} onClick={() => void engine.approveAll()}>
+          <Button size="sm" variant="primary" icon={<Check size={15} aria-hidden />} onClick={approveAll}>
             Approve all
           </Button>
         </div>
@@ -294,7 +355,7 @@ export default function AssistantPanel({ open, onClose }: Props) {
       <form onSubmit={onSubmit} className="shrink-0 border-t border-line px-3 pt-3" style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}>
         {view.allowance && <p className="mb-2 px-1 text-[13px] text-muted">{view.allowance}</p>}
         {blocked ? (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-line-strong bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">
+          <div data-assistant="blocked" className="flex items-center justify-between gap-3 rounded-lg border border-line-strong bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">
             <span>{view.outdated ? 'Groundwork was updated since this chat began. Start a new chat to carry on.' : 'This chat is full. Start a new chat to carry on.'}</span>
             <Button size="sm" variant="primary" onClick={() => act('new')}>
               New chat
@@ -311,10 +372,10 @@ export default function AssistantPanel({ open, onClose }: Props) {
               aria-label="Message to the assistant"
               placeholder={pending.length ? 'Approve above, or say what to do instead' : 'Ask about your projects'}
               enterKeyHint="send"
-              className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-snug text-ink outline-none placeholder:text-muted sm:text-[15px]"
+              className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-snug text-ink outline-none placeholder:text-muted md:text-[15px]"
             />
             {working ? (
-              <button type="button" onClick={() => engine.stop()} aria-label="Stop" title="Stop" className="focus-ring inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-surface text-ink hover:bg-surface-2">
+              <button type="button" onClick={stop} aria-label="Stop" title="Stop" className="focus-ring inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-surface text-ink hover:bg-surface-2">
                 <Square size={14} fill="currentColor" aria-hidden />
               </button>
             ) : (
@@ -333,7 +394,17 @@ export default function AssistantPanel({ open, onClose }: Props) {
   );
 }
 
-function Row({ item, isLast, onOpen, onAct }: { item: Item; isLast: boolean; onOpen: (to: string) => void; onAct: (a: NoticeAction) => void }) {
+interface RowProps {
+  item: Item;
+  isLast: boolean;
+  /** The store this redraw is made from, so a waiting card shows the item exactly as the page behind does. */
+  store: StoreApi;
+  onOpen: (to: string) => void;
+  onAct: (a: NoticeAction) => void;
+  onDecided: (card: string) => void;
+}
+
+function Row({ item, isLast, store, onOpen, onAct, onDecided }: RowProps) {
   switch (item.kind) {
     case 'user':
       return (
@@ -352,13 +423,13 @@ function Row({ item, isLast, onOpen, onAct }: { item: Item; isLast: boolean; onO
       );
     case 'activity':
       return (
-        <p className="flex items-start gap-1.5 text-[13px] text-muted" data-assistant="activity">
-          <Search size={13} className="mt-[3px] shrink-0" aria-hidden />
-          <span>{item.ok ? item.text : `${item.text}, but found nothing`}</span>
+        <p className="flex items-start gap-1.5 text-[13px] text-muted" data-assistant="activity" data-ok={item.ok}>
+          {item.ok ? <Search size={13} className="mt-[3px] shrink-0" aria-hidden /> : <CircleAlert size={13} className="mt-[3px] shrink-0" aria-hidden />}
+          <span>{item.text}</span>
         </p>
       );
     case 'change':
-      return <ChangeCard item={item} onOpen={onOpen} />;
+      return <ChangeCard item={item} store={store} onOpen={onOpen} onDecided={onDecided} />;
     case 'notice': {
       const error = item.tone === 'error';
       return (
@@ -382,17 +453,23 @@ function Row({ item, isLast, onOpen, onAct }: { item: Item; isLast: boolean; onO
   }
 }
 
-function ChangeCard({ item, onOpen }: { item: ChangeItem; onOpen: (to: string) => void }) {
+function ChangeCard({ item, store, onOpen, onDecided }: { item: ChangeItem; store: StoreApi; onOpen: (to: string) => void; onDecided: (card: string) => void }) {
   // While the card waits it is redrawn from the item as it is right now, not as it was when proposed.
-  const live = engine.preview(item);
-  const p = live.preview;
+  const live = engine.preview(item, store);
   const pending = item.state === 'pending';
+  const stale = pending && live.stale;
+  // Once it can no longer be done, the values it was proposed against are out of date: show only what was proposed.
+  const p = stale ? { ...live.preview, rows: live.preview.rows.map((r) => ({ ...r, from: undefined })) } : live.preview;
+  const decide = (approve: boolean) => {
+    onDecided(item.id);
+    engine.decide(item.id, approve);
+  };
   const isNew = item.name === 'create_item';
   const link = item.link ?? p.link;
   return (
-    <section aria-label={p.heading} data-assistant="change" data-state={item.state} className={cx('overflow-hidden rounded-lg border bg-surface', pending ? 'border-brand shadow-sm' : 'border-line-strong')}>
+    <section aria-label={p.heading} data-assistant="change" data-state={item.state} className={cx('overflow-hidden rounded-lg border bg-surface', pending && !stale ? 'border-brand shadow-sm' : 'border-line-strong')}>
       <div className="px-3.5 pt-3 pb-2.5">
-        <p className={cx('text-[12px] font-semibold tracking-wide uppercase', pending ? 'text-brand' : 'text-muted')}>{pending ? 'Needs your approval' : 'Proposed change'}</p>
+        <p className={cx('text-[12px] font-semibold tracking-wide uppercase', pending && !stale ? 'text-brand' : 'text-muted')}>{stale ? 'Can no longer be done' : pending ? 'Needs your approval' : 'Proposed change'}</p>
         <h3 className="mt-0.5 text-[15px] font-semibold text-ink">{p.heading}</h3>
         {p.subject && <p className="text-[14px] text-ink-2">{p.subject}</p>}
       </div>
@@ -417,10 +494,16 @@ function ChangeCard({ item, onOpen }: { item: ChangeItem; onOpen: (to: string) =
       )}
       {p.body && <blockquote className="border-t border-line px-3.5 py-2.5 text-[14px] break-words whitespace-pre-wrap text-ink">{p.body}</blockquote>}
       <div className="border-t border-line bg-surface-2 px-3.5 py-2.5 text-[14px]">
-        {pending && live.stale ? (
+        {stale ? (
           <>
-            <p className="mb-2 text-ink-2">Things have changed since this was proposed, so it can no longer be done as written. Nothing was changed.</p>
-            <Button size="sm" onClick={() => engine.decide(item.id, true)}>
+            <p className="mb-2 text-ink-2">
+              {live.gone === 'project'
+                ? 'This project has been deleted since this was proposed, so the change can no longer be made. Nothing was changed.'
+                : live.gone === 'item'
+                  ? 'This item has been deleted since this was proposed, so the change can no longer be made. Nothing was changed.'
+                  : 'Things have changed since this was proposed, so it can no longer be done as written. Nothing was changed.'}
+            </p>
+            <Button size="sm" onClick={() => decide(true)}>
               OK
             </Button>
           </>
@@ -428,23 +511,32 @@ function ChangeCard({ item, onOpen }: { item: ChangeItem; onOpen: (to: string) =
           <>
             <p className="mb-2 text-[13px] text-muted">{isNew ? 'Nothing is created until you approve.' : 'Nothing is changed until you approve.'}</p>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="primary" icon={<Check size={15} aria-hidden />} onClick={() => engine.decide(item.id, true)}>
+              <Button size="sm" variant="primary" icon={<Check size={15} aria-hidden />} onClick={() => decide(true)}>
                 Approve
               </Button>
-              <Button size="sm" onClick={() => engine.decide(item.id, false)}>
+              <Button size="sm" onClick={() => decide(false)}>
                 Don&rsquo;t do it
               </Button>
             </div>
           </>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            {/* Focus lands here after a decision made from the keyboard, so the outcome is read out. */}
             {item.state === 'approved' && (
-              <p className="flex items-center gap-1.5 font-semibold text-ok">
+              <p tabIndex={-1} data-outcome-for={item.id} className="flex items-center gap-1.5 rounded-sm font-semibold text-ok outline-none focus-visible:ring-2 focus-visible:ring-brand">
                 <Check size={16} aria-hidden /> Approved and done
               </p>
             )}
-            {item.state === 'declined' && <p className="font-semibold text-ink-2">Not done. You declined this.</p>}
-            {item.state === 'failed' && <p className="text-danger">{item.reason === 'save' ? 'Not done. Groundwork could not save this change.' : 'Not done. Things had changed, so this could not be made as written.'}</p>}
+            {item.state === 'declined' && (
+              <p tabIndex={-1} data-outcome-for={item.id} className="rounded-sm font-semibold text-ink-2 outline-none focus-visible:ring-2 focus-visible:ring-brand">
+                Not done. You declined this.
+              </p>
+            )}
+            {item.state === 'failed' && (
+              <p tabIndex={-1} data-outcome-for={item.id} className="rounded-sm text-danger outline-none focus-visible:ring-2 focus-visible:ring-brand">
+                {item.reason === 'save' ? 'Not done. Groundwork could not save this change.' : 'Not done. Things had changed, so this could not be made as written.'}
+              </p>
+            )}
             {link && (
               <a
                 href={`#${link}`}
