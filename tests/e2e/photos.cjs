@@ -12,6 +12,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { chromium } = require('playwright');
 const { withExif, drawPicture, fakeHeic } = require('../fixtures/photo-files.cjs');
 
@@ -87,6 +88,8 @@ function levers() {
     if (window.__refuseDb && k === 'fake-supabase-db' && String(v).includes('"tool":"photos"')) throw new DOMException('Test: the database refused this change', 'QuotaExceededError');
     // Single-user build: this browser's storage is too full to keep the project data with these photos in it.
     if (window.__fullLocal && k === 'groundwork:data:v1' && String(v).includes(window.__fullLocal)) throw new DOMException('Test: storage is full', 'QuotaExceededError');
+    // Single-user build: a save that fails for some reason other than full storage.
+    if (window.__brokenLocal && k === 'groundwork:data:v1') throw new TypeError('Test: this save failed for another reason');
     return setItem.apply(this, arguments);
   };
   const put = IDBObjectStore.prototype.put;
@@ -156,6 +159,16 @@ const toastSeen = (page, text) =>
 async function goTab(page, slug) {
   await page.locator(`#photos-tab-${slug}`).click();
   await page.waitForFunction((s) => document.querySelector(`#photos-tab-${s}`)?.getAttribute('aria-selected') === 'true', slug);
+}
+
+/** Polls `fn` until it gives something true, or `timeout` ms pass. Returns the last answer (false on a throw). */
+async function until(fn, timeout = 5000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const v = await Promise.resolve().then(fn).catch(() => false);
+    if (v || Date.now() > end) return v;
+    await new Promise((r) => setTimeout(r, 150));
+  }
 }
 
 async function idle(page, timeout = 60000) {
@@ -778,6 +791,78 @@ async function section(name, fn) {
   });
 
   /* ------------------------------------------------------------------ */
+  await section('Single-user: a failed save keeps what is on screen', async () => {
+    if (team) {
+      note('Team build: the failed-save checks run only against the single-user build.');
+      return;
+    }
+    await page.goto(`${base}#/p/p_roof/photos`);
+    await page.waitForSelector('h1:has-text("Photos")');
+    const before = await tabCount(page, 'all');
+    const banner = () => page.getByText("Changes can't be saved in this browser").count();
+    const panel = async () => (await page.locator(PANEL).textContent().catch(() => '')) || '';
+    // A save that fails for another reason than full storage: nothing is taken off the screen or blamed on the photo.
+    await page.evaluate(() => {
+      window.__brokenLocal = true;
+    });
+    await choose(page, [await jpeg(page, 'KEEP_1.jpg', { taken: '2023:03:01 08:00:00', hue: 40 })], { wait: false });
+    await until(async () => (await banner()) > 0, 15000);
+    await page.waitForTimeout(800);
+    check(
+      'Single-user: when a save fails for another reason than full storage, the new photo stays on screen and is not reported as "storage is full"',
+      (await tabCount(page, 'all')) === before + 1 && !/storage is full|could not be added/.test(await panel()) && (await banner()) > 0,
+      `count ${await tabCount(page, 'all')} vs ${before + 1}; panel "${await panel()}"`,
+    );
+    // Storage stays full even without the new photos: taking them out would not help, so they stay.
+    await page.evaluate(() => {
+      window.__brokenLocal = false;
+      window.__fullLocal = '"projects"';
+    });
+    await choose(page, [await jpeg(page, 'KEEP_2.jpg', { taken: '2023:03:01 08:10:00', hue: 140 })], { wait: false });
+    await page.waitForFunction((n) => document.querySelectorAll('[data-photo-tile]').length >= n, 2);
+    await page.waitForTimeout(1200);
+    check(
+      'Single-user: when the save fails because of something else, new photos are not taken out or blamed',
+      (await tabCount(page, 'all')) === before + 2 && !/storage is full|could not be added/.test(await panel()) && (await banner()) > 0,
+      `count ${await tabCount(page, 'all')} vs ${before + 2}; panel "${await panel()}"`,
+    );
+    // A caption typed on a new photo that has not been saved yet: the photo is kept with it, even when it is what does not fit.
+    await page.evaluate(() => document.querySelector('[data-photo-tile]').click());
+    await page.getByRole('dialog').waitFor();
+    await page.evaluate(() => {
+      window.__fullLocal = 'TYPED_CAPTION';
+    });
+    await page.locator('#photo-caption').fill('TYPED_CAPTION');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(1200);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    check(
+      'Single-user: a photo edited before its first save is not taken out when the save fails, and its caption stays',
+      (await tabCount(page, 'all')) === before + 2 && (await page.getByText('TYPED_CAPTION').count()) > 0 && !/storage is full|could not be added/.test(await panel()) && (await banner()) > 0,
+      `count ${await tabCount(page, 'all')} vs ${before + 2}; panel "${await panel()}"`,
+    );
+    // With room again, the next change saves everything.
+    await page.evaluate(() => {
+      window.__fullLocal = '';
+    });
+    await page.evaluate(() => document.querySelector('[data-photo-tile]').click());
+    await page.getByRole('dialog').waitFor();
+    await page.locator('#photo-caption').fill('TYPED_CAPTION kept');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    await idle(page, 20000);
+    await page.waitForTimeout(600);
+    await page.reload();
+    await page.waitForSelector('h1:has-text("Photos")');
+    check(
+      'Single-user: with room again, both photos and the typed caption are saved, after reloading too',
+      (await tabCount(page, 'all')) === before + 2 && (await page.evaluate(() => localStorage.getItem('groundwork:data:v1').includes('TYPED_CAPTION kept'))) && (await banner()) === 0,
+      `count ${await tabCount(page, 'all')} vs ${before + 2}`,
+    );
+  });
+
+  /* ------------------------------------------------------------------ */
   let total = 0;
   await section('Search and select', async () => {
     await page.goto(PHOTOS);
@@ -1355,19 +1440,31 @@ async function section(name, fn) {
     await choose(page, pics, { caption: 'Deleted with the project' });
     await page.waitForTimeout(600);
     const added = (await storedFiles(page)) - files0;
+    const shown = await tabCount(page, 'all');
+    // As the Danger zone says: export a backup first. It holds the photos' entries, not their pictures.
+    await page.goto(`${base}#/settings`);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export backup' }).click()]);
+    const backup = path.join(os.tmpdir(), `groundwork-photos-backup-${process.pid}.json`);
+    await download.saveAs(backup);
     await page.goto(`${base}#/p/${other}/settings`);
     await page.getByRole('button', { name: 'Delete project' }).click();
     await page.getByRole('button', { name: 'Yes, delete' }).click();
     await page.waitForFunction(() => !location.hash.includes('/p/'), null, { timeout: 10000 });
-    const left = await (async () => {
-      for (let t = 0; t < 40; t++) {
-        const n = await storedFiles(page);
-        if (n <= files0) return n;
-        await page.waitForTimeout(250);
-      }
-      return storedFiles(page);
-    })();
-    check('Deleting a project deletes its stored photo pictures too', added === 6 && left <= files0, `added ${added}, ${left - files0} left behind`);
+    await page.waitForTimeout(1500);
+    const left = await storedFiles(page);
+    check('Deleting a project keeps its stored pictures, so the backup taken first can bring it back whole', added === 6 && left - files0 === 6, `added ${added}, ${left - files0} kept`);
+    await page.goto(`${base}#/settings`);
+    await page.locator('input[aria-label="Backup file"]').setInputFiles(backup);
+    await until(() => page.getByText(/(Restored|Imported) \d+ projects? from/).first().isVisible(), 15000);
+    fs.rmSync(backup, { force: true });
+    await page.goto(`${base}#/p/${other}/photos`);
+    await page.waitForSelector('h1:has-text("Photos")');
+    await page.waitForFunction(() => document.querySelectorAll('[data-photo-tile] img').length > 0, null, { timeout: 15000 }).catch(() => {});
+    const pictures = await until(
+      () => page.locator('[data-photo-tile] img').evaluateAll((imgs) => imgs.length > 0 && imgs.every((i) => i.complete && i.naturalWidth > 0)),
+      15000,
+    );
+    check('After restoring that backup, the project is back with its photos, and their pictures show', (await tabCount(page, 'all')) === shown && pictures, `count ${await tabCount(page, 'all')} vs ${shown}, pictures ${pictures}`);
     await page.goto(PHOTOS);
     await page.waitForSelector('h1:has-text("Photos")');
     check('The other projects keep their photos', (await tabCount(page, 'all')) === total, `${await tabCount(page, 'all')} vs ${total}`);

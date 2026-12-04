@@ -3,7 +3,7 @@ import type { AppData, AttachmentRef, Comment, Company, Contact, ID, Project, Se
 import { buildSeedData } from './seed';
 import { getTool, nounLower, type Ctx } from './tools';
 import { todayISO, uid } from './format';
-import { deleteFile, deleteFiles } from './attachments';
+import { deleteFile } from './attachments';
 import * as remote from './backend';
 import { TEAM_MODE } from './backend';
 
@@ -100,20 +100,20 @@ const createOutcomes = new WeakMap<ToolRecord, Promise<void>>();
 
 /**
  * Single-user mode: records someone is waiting to hear about, by id, until a save to this browser
- * that includes them succeeds or fails. Everything is kept in one entry in the browser's storage,
- * so when that is full a new record is not saved, and the record is taken off the screen again.
+ * that includes them succeeds (or they are left out of it, see saveLocal). `record` is the item as it
+ * was made: while the item on screen is still that same object, nobody has changed it since.
  */
-const localOutcomes = new Map<ID, { resolve: () => void; reject: (e: Error) => void }>();
+const localOutcomes = new Map<ID, { record: ToolRecord; resolve: () => void; reject: (e: Error) => void }>();
 
 /**
  * For a record just made with createRecord: resolves once the server has stored it, or rejects if the
  * server refused it (the record then drops off the screen with the reload that follows). In
- * single-user mode, the same for this browser's storage: it rejects when the storage is full, and
- * the record is taken out again.
+ * single-user mode, the same for this browser's storage: it rejects when the storage is full and
+ * leaving the new record out is what lets everything else be saved; the record is then taken out again.
  */
 export function whenCreated(record: ToolRecord): Promise<void> {
   if (TEAM_MODE) return createOutcomes.get(record) ?? Promise.resolve();
-  return new Promise<void>((resolve, reject) => localOutcomes.set(record.id, { resolve, reject }));
+  return new Promise<void>((resolve, reject) => localOutcomes.set(record.id, { record, resolve, reject }));
 }
 
 /** A record deleted before it was saved has nothing left to wait for. */
@@ -124,33 +124,56 @@ function forgetLocal(ids: Iterable<ID>) {
   }
 }
 
-/** Settles what is waiting on a save to this browser of `saved`. Returns the ids of the records that were not saved. */
-function settleLocal(saved: AppData, ok: boolean): Set<ID> {
-  const lost = new Set<ID>();
-  if (!localOutcomes.size) return lost;
+/** Resolves what was waiting on a save to this browser that has now stored `saved`. */
+function settleLocal(saved: AppData) {
+  if (!localOutcomes.size) return;
   for (const list of Object.values(saved.records)) {
     for (const r of list) {
       const waiting = localOutcomes.get(r.id);
       if (!waiting) continue;
       localOutcomes.delete(r.id);
-      if (ok) waiting.resolve();
-      else {
-        lost.add(r.id);
-        waiting.reject(new Error("This browser's storage is full."));
-      }
+      waiting.resolve();
     }
   }
-  return lost;
 }
 
-/** Every stored file an item holds: its attachments, a photo's picture and preview, a drawing's PDF. */
-function fileIds(r: ToolRecord): string[] {
-  const ids = (r.attachments ?? []).map((a) => a.id);
-  for (const key of ['image', 'thumb', 'sheetFile']) {
-    const ref = r[key] as AttachmentRef | undefined;
-    if (ref && typeof ref.id === 'string') ids.push(ref.id);
+function isQuotaError(e: unknown): boolean {
+  return e instanceof DOMException && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
+}
+
+const withoutRecords = (records: AppData['records'], ids: Set<ID>): AppData['records'] =>
+  Object.fromEntries(Object.entries(records).map(([k, list]) => [k, list.filter((r) => !ids.has(r.id))]));
+
+/**
+ * Writes `snapshot` to this browser's storage. When it does not fit, new records still waiting on
+ * their first save that nobody has changed since they were made (photos being added) are left out,
+ * but only if that is what lets the rest be saved: they are then rejected and returned in `left`, to
+ * be taken off the screen. Anything else (a record someone typed or edited, a failure that is not
+ * full storage, or storage that stays full without them) keeps everything on screen and returns ok false.
+ */
+function saveLocal(snapshot: AppData): { ok: boolean; left: Set<ID> } {
+  const left = new Set<ID>();
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    settleLocal(snapshot);
+    return { ok: true, left };
+  } catch (e) {
+    if (!isQuotaError(e) || !localOutcomes.size) return { ok: false, left };
   }
-  return ids;
+  for (const list of Object.values(snapshot.records)) for (const r of list) if (localOutcomes.get(r.id)?.record === r) left.add(r.id);
+  if (!left.size) return { ok: false, left };
+  const rest = { ...snapshot, records: withoutRecords(snapshot.records, left) };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(rest));
+  } catch {
+    return { ok: false, left: new Set() };
+  }
+  settleLocal(rest);
+  for (const id of left) {
+    localOutcomes.get(id)?.reject(new Error("This browser's storage is full."));
+    localOutcomes.delete(id);
+  }
+  return { ok: true, left };
 }
 
 export function nextNumber(records: ToolRecord[], projectId: ID, prefix: string, pad: number): string {
@@ -335,25 +358,20 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
 
   /* ----- local mode: persist to this browser ----- */
   const unsaved = useRef<AppData | null>(null);
+  /** Saves to this browser and shows the outcome. New photos the full storage cannot keep (see saveLocal) leave the screen. */
+  const writeLocal = useCallback((snapshot: AppData): boolean => {
+    const { ok, left } = saveLocal(snapshot);
+    setStorageOk(ok);
+    if (left.size) setData((d) => ({ ...d, records: withoutRecords(d.records, left) }));
+    return ok;
+  }, []);
   useEffect(() => {
     if (TEAM_MODE) return;
     unsaved.current = data;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      unsaved.current = null;
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-        setStorageOk(true);
-        settleLocal(data, true);
-      } catch {
-        setStorageOk(false);
-        // New records someone is waiting on (photos being added) are taken out again, so the screen
-        // shows what is really kept and the rest of the work can still be saved without them.
-        const lost = settleLocal(data, false);
-        if (lost.size) {
-          setData((d) => ({ ...d, records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => !lost.has(r.id))])) }));
-        }
-      }
+      // Not saved: kept as unsaved, so leaving or hiding the page tries again.
+      if (writeLocal(data)) unsaved.current = null;
     }, 250);
     return () => window.clearTimeout(saveTimer.current);
   }, [data]);
@@ -367,12 +385,8 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       if (!waiting || (e.type === 'visibilitychange' && document.visibilityState !== 'hidden')) return;
       unsaved.current = null;
       window.clearTimeout(saveTimer.current);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(waiting));
-        settleLocal(waiting, true);
-      } catch {
-        // Storage is full; the next ordinary save reports it.
-      }
+      // A failed save here shows the "can't be saved" banner, and is tried again when the page is hidden next.
+      if (!writeLocal(waiting)) unsaved.current = waiting;
     };
     window.addEventListener('pagehide', saveNow);
     document.addEventListener('visibilitychange', saveNow);
@@ -380,7 +394,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       window.removeEventListener('pagehide', saveNow);
       document.removeEventListener('visibilitychange', saveNow);
     };
-  }, []);
+  }, [writeLocal]);
 
   /* ----- team mode: load, live updates, refresh on focus ----- */
   const refresh = useCallback(async () => {
@@ -524,26 +538,18 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       },
       deleteProject: (id) => {
         const touched = data.contacts.filter((c) => c.projectIds.includes(id)).map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) }));
-        // The project's stored files (attachments, photos and their previews, drawing PDFs) go with it,
-        // except any another project's item still points at.
-        const all = Object.values(data.records).flat();
-        const files = (list: ToolRecord[]) => new Set(list.flatMap(fileIds));
-        const elsewhere = files(all.filter((r) => r.projectId !== id));
-        const gone = [...files(all.filter((r) => r.projectId === id))].filter((f) => !elsewhere.has(f));
+        // Its stored files (attachments, photos, drawing PDFs) are kept: a backup holds only their ids, so
+        // restoring the backup taken before deleting (or a tab still showing the project) needs them.
         mutate((d) => ({
           ...d,
           projects: d.projects.filter((p) => p.id !== id),
           contacts: d.contacts.map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) })),
           records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => r.projectId !== id)])),
         }));
-        if (!TEAM_MODE) {
-          forgetLocal(all.filter((r) => r.projectId === id).map((r) => r.id));
-          void deleteFiles(gone);
-        }
+        if (!TEAM_MODE) forgetLocal(Object.values(data.records).flatMap((list) => list.filter((r) => r.projectId === id).map((r) => r.id)));
         push(async () => {
           await remote.deleteRows('projects', [id]); // records go with it
           await remote.upsertRows('contacts', touched);
-          void deleteFiles(gone);
         });
       },
       saveCompany: (c) => {
