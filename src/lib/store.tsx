@@ -90,9 +90,22 @@ export interface StoreApi {
   syncError: string;
   dismissSyncError: () => void;
   refresh: () => Promise<void>;
+  /** Resolves once every change made so far has been sent to the server (at once in single-user mode). */
+  whenSaved: () => Promise<void>;
 }
 
 const StoreContext = createContext<StoreApi | null>(null);
+
+const createOutcomes = new WeakMap<ToolRecord, Promise<void>>();
+
+/**
+ * For a record just made with createRecord: resolves once the server has stored it, or rejects if the
+ * server refused it (the record then drops off the screen with the reload that follows). Resolves at
+ * once in single-user mode.
+ */
+export function whenCreated(record: ToolRecord): Promise<void> {
+  return createOutcomes.get(record) ?? Promise.resolve();
+}
 
 export function nextNumber(records: ToolRecord[], projectId: ID, prefix: string, pad: number): string {
   let max = 0;
@@ -275,10 +288,13 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
   const afterLoad = useRef<(fresh: AppData) => void>(() => {});
 
   /* ----- local mode: persist to this browser ----- */
+  const unsaved = useRef<AppData | null>(null);
   useEffect(() => {
     if (TEAM_MODE) return;
+    unsaved.current = data;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
+      unsaved.current = null;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         setStorageOk(true);
@@ -288,6 +304,29 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     }, 250);
     return () => window.clearTimeout(saveTimer.current);
   }, [data]);
+
+  // The save above waits for a quiet quarter second, and a long run of changes (a big photo upload)
+  // keeps pushing it back. Closing or leaving the tab in the meantime must not lose that work.
+  useEffect(() => {
+    if (TEAM_MODE) return;
+    const saveNow = (e: Event) => {
+      const waiting = unsaved.current;
+      if (!waiting || (e.type === 'visibilitychange' && document.visibilityState !== 'hidden')) return;
+      unsaved.current = null;
+      window.clearTimeout(saveTimer.current);
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(waiting));
+      } catch {
+        // Storage is full; the next ordinary save reports it.
+      }
+    };
+    window.addEventListener('pagehide', saveNow);
+    document.addEventListener('visibilitychange', saveNow);
+    return () => {
+      window.removeEventListener('pagehide', saveNow);
+      document.removeEventListener('visibilitychange', saveNow);
+    };
+  }, []);
 
   /* ----- team mode: load, live updates, refresh on focus ----- */
   const refresh = useCallback(async () => {
@@ -330,16 +369,21 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     };
   }, [refresh]);
 
-  /** Send a change to the server, in order. On failure, show it and reload the truth. */
+  /**
+   * Send a change to the server, in order. On failure, show it and reload the truth.
+   * Returns that change's own outcome, for the few callers that need to know (it rejects if it failed).
+   */
   const push = useCallback(
-    (op: () => Promise<unknown>) => {
-      if (!TEAM_MODE) return;
-      queue.current = queue.current
-        .then(op)
-        .catch((e) => {
-          setSyncError(`Your last change didn't save: ${remote.errorText(e)}. Showing the latest saved data.`);
-          void refresh();
-        });
+    (op: () => Promise<unknown>): Promise<void> => {
+      if (!TEAM_MODE) return Promise.resolve();
+      const run = queue.current.then(op);
+      queue.current = run.catch((e) => {
+        setSyncError(`Your last change didn't save: ${remote.errorText(e)}. Showing the latest saved data.`);
+        void refresh();
+      });
+      const outcome = run.then(() => undefined);
+      outcome.catch(() => undefined); // callers that don't ask are covered by the handler above
+      return outcome;
     },
     [refresh],
   );
@@ -408,6 +452,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       syncError,
       dismissSyncError: () => setSyncError(''),
       refresh,
+      whenSaved: () => queue.current.then(() => undefined),
       updateSettings: (patch) => {
         if (team) {
           // Who you are comes from your sign-in; only the company name is shared.
@@ -476,11 +521,12 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
           record.number = nextNumber(current, projectId, tool.numberPrefix, tool.numberPad);
           return { ...d, records: { ...d.records, [toolKey]: [...current, record] } };
         });
-        push(async () => {
+        const saved = push(async () => {
           // The server hands out the final number so teammates never get duplicates.
           const number = await remote.createRecord(tool, record);
           if (number !== record.number) mapRecord(toolKey, record.id, (r) => ({ ...r, number }));
         });
+        createOutcomes.set(record, saved);
         return record;
       },
       updateRecord: (toolKey, id, patch) => {
