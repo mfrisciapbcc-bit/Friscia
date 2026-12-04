@@ -1,9 +1,10 @@
 import { Plus, Trash2 } from 'lucide-react';
 import type { AppData, ToolRecord } from '../lib/types';
 import { companyById, projectContacts, projectRecords } from '../lib/store';
-import { COST_CODES, getTool, recordIdent, recordTitle, type Ctx, type FieldDef } from '../lib/tools';
+import { getTool, recordIdent, recordTitle, type Ctx, type FieldDef } from '../lib/tools';
 import { fmtMoney, fmtNumber } from '../lib/format';
 import { Button, cx } from './ui';
+import { CostCodeInput } from './CostCodeInput';
 
 function contactOptions(data: AppData, projectId: string | undefined, current: unknown) {
   const list = projectContacts(data, projectId);
@@ -20,6 +21,26 @@ function contactOptions(data: AppData, projectId: string | undefined, current: u
 }
 
 const toNum = (s: string) => (s === '' ? '' : Number(s));
+
+/**
+ * Keeps a typed number within the field's limits. While typing, only limits that a number on its way to
+ * a good value can never cross are applied (the highest value, and a lowest value of 0 or less), so the
+ * keyboard is never fought; the rest is applied when the person leaves the box.
+ */
+const clampTo = (field: FieldDef, v: unknown, typing = false): unknown => {
+  if (v === '' || v == null || !isFinite(Number(v))) return v;
+  let n = Number(v);
+  if (field.min !== undefined && (!typing || field.min <= 0)) n = Math.max(field.min, n);
+  if (field.max !== undefined && (!typing || field.max >= 0)) n = Math.min(field.max, n);
+  return n === Number(v) ? v : n;
+};
+
+/**
+ * The least width of each kind of column in a table field. Set as an inline style because the app's
+ * global `* { min-width: 0 }` rule outranks Tailwind's min-width utilities, so they never applied and
+ * a phone squeezed every box (the cost code picker to a sliver).
+ */
+const columnMinWidth = (c: FieldDef) => (c.type === 'costCode' ? 250 : c.type === 'text' ? 180 : c.type === 'number' ? 84 : 130);
 
 interface Props {
   field: FieldDef;
@@ -42,7 +63,20 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
     case 'textarea':
       return <textarea {...common} className={cls} rows={compact ? 2 : 4} value={String(v)} onChange={(e) => onChange(e.target.value)} placeholder={field.placeholder} />;
     case 'number':
-      return <input {...common} type="number" inputMode="decimal" className={cx(cls, 'tnum')} value={v === '' ? '' : String(v)} onChange={(e) => onChange(toNum(e.target.value))} placeholder={field.placeholder} />;
+      return (
+        <input
+          {...common}
+          type="number"
+          inputMode="decimal"
+          min={field.min}
+          max={field.max}
+          className={cx(cls, 'tnum')}
+          value={v === '' ? '' : String(v)}
+          onChange={(e) => onChange(clampTo(field, toNum(e.target.value), true))}
+          onBlur={() => clampTo(field, v) !== v && onChange(clampTo(field, v))}
+          placeholder={field.placeholder}
+        />
+      );
     case 'currency':
       return (
         <div className="relative">
@@ -53,7 +87,18 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
     case 'percent':
       return (
         <div className="relative">
-          <input {...common} type="number" inputMode="decimal" step="0.1" className={cx(cls, 'pr-7 tnum')} value={v === '' ? '' : String(v)} onChange={(e) => onChange(toNum(e.target.value))} />
+          <input
+            {...common}
+            type="number"
+            inputMode="decimal"
+            step="0.1"
+            min={field.min}
+            max={field.max}
+            className={cx(cls, 'pr-7 tnum')}
+            value={v === '' ? '' : String(v)}
+            onChange={(e) => onChange(clampTo(field, toNum(e.target.value), true))}
+            onBlur={() => clampTo(field, v) !== v && onChange(clampTo(field, v))}
+          />
           <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-muted">%</span>
         </div>
       );
@@ -137,18 +182,9 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
       );
     }
     case 'costCode': {
-      const budgetCodes = projectId ? projectRecords(ctx.data, 'budget', projectId).map((b) => String(b.costCode)) : [];
-      const codes = [...new Set([...budgetCodes, ...COST_CODES])].sort();
-      return (
-        <>
-          <input {...common} className={cls} list="cost-codes" value={String(v)} onChange={(e) => onChange(e.target.value)} placeholder="09-2900 Gypsum Board" />
-          <datalist id="cost-codes">
-            {codes.map((c) => (
-              <option key={c} value={c} />
-            ))}
-          </datalist>
-        </>
-      );
+      // Codes already on this project's budget are offered first, so the item lands on the right budget row.
+      const budgetCodes = projectId ? projectRecords(ctx.data, 'budget', projectId).map((b) => (typeof b.costCode === 'string' ? b.costCode : '')) : [];
+      return <CostCodeInput id={id} value={typeof v === 'string' ? v : String(v)} onChange={onChange} budgetCodes={budgetCodes} compact={compact} invalid={invalid} />;
     }
     case 'recordRef': {
       const refTool = getTool(field.refTool);
@@ -179,6 +215,11 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
   const total = field.rowTotal ? rows.reduce((s, r) => s + field.rowTotal!(r), 0) : null;
   const isMoney = cols.some((c) => c.type === 'currency');
   const fmtTotal = (n: number) => (isMoney ? fmtMoney(n, true) : fmtNumber(n));
+  /** The total under a summed column: dollars for a money column, a plain number otherwise. */
+  const columnTotal = (c: FieldDef) => {
+    const sum = rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0);
+    return c.type === 'currency' ? fmtMoney(sum, true) : fmtNumber(sum);
+  };
 
   return (
     <div id={id} className="rounded-md border border-line-strong">
@@ -199,13 +240,7 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
             {rows.map((row, i) => (
               <tr key={i}>
                 {cols.map((c) => (
-                  <td
-                    key={c.key}
-                    className={cx(
-                      'p-1.5!',
-                      c.type === 'text' || c.type === 'costCode' ? 'min-w-[180px]' : c.type === 'number' ? 'w-24 min-w-[84px]' : 'min-w-[130px]',
-                    )}
-                  >
+                  <td key={c.key} className={cx('p-1.5!', c.type === 'number' && 'w-24')} style={{ minWidth: columnMinWidth(c) }}>
                     <FieldInput field={c} value={row[c.key]} onChange={(v) => set(i, c.key, v)} ctx={ctx} projectId={projectId} id={`${id}-${i}-${c.key}`} compact />
                   </td>
                 ))}
@@ -223,7 +258,7 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
               <tr>
                 {cols.map((c, i) => (
                   <td key={c.key} className={cx(field.sumColumns?.includes(c.key) && 'num')}>
-                    {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? fmtNumber(rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0)) : ''}
+                    {i === 0 ? 'Total' : field.sumColumns?.includes(c.key) ? columnTotal(c) : ''}
                   </td>
                 ))}
                 {total !== null && <td className="num">{fmtTotal(total)}</td>}

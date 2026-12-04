@@ -1,0 +1,145 @@
+/*
+  The budget table: the app's data table, tightened so eleven columns fit a
+  desktop screen, with the cost code column pinned so it stays in view when a
+  phone scrolls the table sideways.
+*/
+.budget-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.budget-table th,
+.budget-table td {
+  padding: 9px 7px;
+  border-bottom: 1px solid var(--color-line);
+  vertical-align: top;
+  text-align: left;
+}
+.budget-table thead th {
+  font-weight: 600;
+  font-size: 12.5px;
+  line-height: 1.25;
+  color: var(--color-muted);
+  background: var(--color-surface-2);
+  border-bottom-color: var(--color-line-strong);
+  vertical-align: bottom;
+}
+.budget-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.budget-table thead .num {
+  white-space: normal;
+}
+
+/* The pinned cost code column. */
+.budget-table .pin {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--color-surface);
+  border-right: 1px solid var(--color-line);
+  width: 148px;
+  min-width: 148px;
+  max-width: 148px;
+  padding-left: 8px;
+  font-size: 13.5px;
+}
+.budget-table thead .pin {
+  z-index: 3;
+  background: var(--color-surface-2);
+}
+/* On a phone the sub / vendor is written under the cost code instead, so more of the figures fit on screen. */
+.budget-table .vendor {
+  display: none;
+  min-width: 100px;
+  max-width: 170px;
+  color: var(--color-ink-2);
+}
+@media (min-width: 640px) {
+  .budget-table .vendor {
+    display: table-cell;
+  }
+  .budget-table .pin {
+    width: 182px;
+    min-width: 182px;
+    max-width: 240px;
+    padding-left: 12px;
+  }
+}
+/* Small laptops: a slightly narrower cost code column, and the pending notes may wrap, so all eleven columns still fit. */
+@media (min-width: 640px) and (max-width: 1339px) {
+  .budget-table .pin {
+    width: 168px;
+    min-width: 168px;
+  }
+  .budget-table [data-pending] {
+    white-space: normal;
+  }
+}
+
+.budget-table tr.code-row {
+  cursor: pointer;
+}
+.budget-table tr.code-row:hover > td {
+  background: color-mix(in oklab, var(--color-brand) 5%, var(--color-surface));
+}
+.budget-table tr.code-row.is-open > td {
+  background: color-mix(in oklab, var(--color-brand) 7%, var(--color-surface));
+  border-bottom-color: transparent;
+}
+
+.budget-table tr.group-row > td {
+  padding: 7px 0;
+  background: var(--color-surface-2);
+  border-bottom-color: var(--color-line-strong);
+}
+.budget-table tr.subtotal-row > td,
+.budget-table tfoot td {
+  background: var(--color-surface-2);
+  font-weight: 600;
+}
+.budget-table tr.subtotal-row > td {
+  border-bottom-color: var(--color-line-strong);
+}
+.budget-table tfoot .pin {
+  background: var(--color-surface-2);
+}
+.budget-table tfoot td {
+  border-top: 1px solid var(--color-line-strong);
+  border-bottom: 0;
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+.budget-table tr.detail-row > td {
+  padding: 0;
+  background: var(--color-surface-2);
+  border-bottom-color: var(--color-line-strong);
+}
+/* Keeps a row's detail (and the section names) in view instead of stretching across the whole scrolling table. */
+.budget-table .stay {
+  position: sticky;
+  left: 0;
+}
+
+/* The copy of the heading row that stays under the app bar while a long table is scrolled (see BudgetTable). */
+.budget-float {
+  position: fixed;
+  z-index: 30;
+  overflow: hidden;
+  box-shadow: 0 2px 4px -2px color-mix(in oklab, var(--color-ink) 25%, transparent);
+}
+.budget-float .budget-table {
+  table-layout: fixed;
+}
+.budget-float th {
+  box-sizing: border-box;
+}
+.budget-float th.pin {
+  position: relative;
+  left: auto;
+}
