@@ -8,6 +8,7 @@ const percent = (v: number | null) => (v === null ? '' : (Math.round(v * 10) / 1
 const BASIS: Record<BudgetRow['percentBasis'], string> = {
   typed: 'Typed on the budget line',
   invoiced: 'Invoiced divided by revised budget',
+  mixed: 'Typed on some budget lines, invoices for the rest',
   none: '',
 };
 
@@ -50,13 +51,27 @@ export function budgetCsv(project: Project, summary: BudgetSummary): string {
     'Projected cost',
     'Over / under',
     'Budget line',
+    'Note',
   ];
   const rows: string[][] = [];
   for (const g of groups) {
-    for (const r of g.rows) rows.push([g.group, r.code, r.vendor, ...figureCells(r, BASIS[r.percentBasis]), r.lineId ? 'Yes' : r.committed || r.pendingCommit || r.invoiced ? 'Unbudgeted' : 'No budget line']);
+    for (const r of g.rows) {
+      const notes = [
+        r.similarTo.length ? `Same code as ${r.similarTo.join(' and ')}, written differently` : '',
+        r.setAgainstOpenBudget > 0 ? `${money(r.setAgainstOpenBudget)} of these commitments counted against open budget` : '',
+      ].filter(Boolean);
+      rows.push([g.group, r.code, r.vendor, ...figureCells(r, BASIS[r.percentBasis]), r.lineId ? 'Yes' : !r.hasCode ? '' : r.committed || r.pendingCommit || r.invoiced ? 'Unbudgeted' : 'No budget line', notes.join('. ')]);
+    }
     if (groups.length > 1) rows.push([g.group, `${g.group} subtotal`, '', ...figureCells(g.totals, g.totals.percentComplete === null ? '' : 'Weighted by revised budget'), '']);
   }
-  rows.push(['', 'Total', '', ...figureCells(totals, totals.percentComplete === null ? '' : 'Weighted by revised budget, profit left out'), '']);
+  rows.push([
+    '',
+    'Total',
+    '',
+    ...figureCells(totals, totals.percentComplete === null ? '' : 'Weighted by revised budget, profit left out'),
+    '',
+    summary.uncoded.commitments > 0 ? `Projected cost is an estimate: ${money(summary.uncoded.commitments)} of commitments have no cost code` : '',
+  ]);
 
   const share = (v: number) => (totals.costBudget > 0 ? `${Math.round((v / totals.costBudget) * 100)}% of revised budget` : '');
   rows.push(
@@ -67,7 +82,17 @@ export function budgetCsv(project: Project, summary: BudgetSummary): string {
     ['', 'Revised budget', money(totals.costBudget), totals.profitBudget ? `Before ${money(totals.profitBudget)} profit` : ''],
     ['', 'Committed', money(totals.committed), share(totals.committed)],
     ['', 'Invoiced to date', money(totals.invoiced), share(totals.invoiced)],
-    ['', 'Projected margin', money(summary.projectedMargin), contract.revised ? `${((summary.projectedMargin / contract.revised) * 100).toFixed(1)}% of revised contract` : ''],
+    [
+      '',
+      'Projected margin',
+      money(summary.projectedMargin),
+      [
+        contract.revised ? `${((summary.projectedMargin / contract.revised) * 100).toFixed(1)}% of revised contract` : '',
+        summary.uncoded.commitments > 0 ? `Estimate: ${money(summary.uncoded.commitments)} of commitments have no cost code` : '',
+      ]
+        .filter(Boolean)
+        .join('. '),
+    ],
   );
 
   const detail: string[][] = [];

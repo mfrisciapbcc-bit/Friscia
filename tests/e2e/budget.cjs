@@ -81,9 +81,10 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
 
   /* ---------- helpers ---------- */
 
+  /** Opens a project's budget and waits for that project's own table, never the one the page showed before. */
   const openBudget = async (project) => {
     await page.goto(`${base}/#/p/${project}/budget`);
-    await page.locator('tr.code-row').first().waitFor();
+    await page.locator(`[data-budget-project="${project}"] tr.code-row`).first().waitFor();
   };
   const rowSel = (code) => `tr.code-row[data-code="${code.replace(/"/g, '\\"')}"]`;
   const detailSel = (code) => `[data-detail="${code.replace(/"/g, '\\"')}"]`;
@@ -157,6 +158,24 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
       return out;
     });
   const readRow = async (code) => (await readTable()).rows.find((r) => r.code === code);
+  /** Where the floating heading row sits, and whether its headings line up with the columns below. */
+  const floatingHeadings = () =>
+    page.evaluate(() => {
+      const float = document.querySelector('[data-budget-floating-header]');
+      if (!float) return null;
+      const bar = document.querySelector('header').getBoundingClientRect().bottom;
+      const heads = [...float.querySelectorAll('th')];
+      const row = [...document.querySelectorAll('.budget-table tbody tr.code-row')].find((tr) => tr.getBoundingClientRect().top > bar + 80);
+      const x = (el) => Math.round(el.getBoundingClientRect().left);
+      const at = (label) => heads.find((h) => h.textContent.replace(/\u00a0/g, ' ') === label);
+      return {
+        top: Math.round(float.getBoundingClientRect().top),
+        bar: Math.round(bar),
+        pin: [x(at('Cost code')), x(row.querySelector('td.pin'))],
+        invoiced: [x(at('Invoiced')), x(row.querySelector('td[data-col="invoiced"]'))],
+        variance: [x(at('Over / under')), x(row.querySelector('td[data-col="variance"]'))],
+      };
+    });
   const readTiles = () =>
     page.evaluate(() =>
       [...document.querySelectorAll('[data-budget-tiles] > *')].map((t) => {
@@ -336,6 +355,15 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     return scroll <= client + 1 || `table is ${scroll}px in a ${client}px panel`;
   });
   await shot('01-budget-desktop-light', { fullPage: true });
+  await check('Desktop: the column headings stay in view under the app bar on a long table', async () => {
+    await page.locator(rowSel('500-05 Superintendent')).evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await page.waitForTimeout(200);
+    const f = await floatingHeadings();
+    if (shotsDir) await page.screenshot({ path: path.join(shotsDir, `${mode}-01a-budget-desktop-scrolled.png`) });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    if (!f) return 'no headings in view after scrolling down';
+    return (near(f.top, f.bar, 1) && near(f.invoiced[0], f.invoiced[1], 1) && near(f.variance[0], f.variance[1], 1)) || JSON.stringify(f);
+  });
   await theme('dark');
   await shot('02-budget-desktop-dark', { fullPage: true });
   await theme('light');
@@ -459,7 +487,14 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
   await check('Clearing the typed % goes back to invoiced / revised budget', async () => {
     await page.locator(detailSel(GC)).getByRole('button', { name: 'Clear typed %' }).click();
     await toast(`${GC} now uses invoices for % complete`);
-    const row = await readRow(GC);
+    // In the team build the server's echo of the earlier "60%" save can land just after the clear and show
+    // 60% for a moment, until the echo of the clear arrives (the shared store does this for every tool).
+    // So give the row a few seconds to settle before reading it.
+    let row = await readRow(GC);
+    for (let i = 0; i < 20 && (row.typed || row.percent !== Math.round((row.invoiced / row.revised) * 100)); i++) {
+      await page.waitForTimeout(200);
+      row = await readRow(GC);
+    }
     const want = Math.round((row.invoiced / row.revised) * 100);
     return (row.percent === want && !row.typed) || `row shows ${row.percent}%, expected ${want}`;
   });
@@ -489,6 +524,59 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     const row = await readRow(GC);
     return near(row.invoiced, gc0.invoiced) || `row invoiced ${row.invoiced}`;
   });
+
+  if (mode === 'team') {
+    await check('Saving a budget line form that was open while someone added an invoice keeps that invoice', async () => {
+      const href = await (await openRow(GC)).getByRole('link', { name: 'Open the budget line' }).getAttribute('href');
+      const other = await context.newPage();
+      other.on('pageerror', (e) => errors.push(`page error (second tab): ${e.message}`));
+      other.on('console', (m) => {
+        if (m.type() === 'error') errors.push(`console error (second tab): ${m.text()}`);
+      });
+      try {
+        await other.goto(`${base}/${href}/edit`);
+        // Each tab signs in on its own.
+        await other.waitForFunction(() => !!document.querySelector('#login-email, #f-notes'), null, { timeout: 20000 });
+        if (await other.locator('#login-email').count()) {
+          await other.fill('#login-email', 'admin@example.com');
+          await other.fill('#login-password', 'password123');
+          await other.getByRole('button', { name: 'Sign in', exact: true }).click();
+          await other.locator('#login-email').waitFor({ state: 'detached' });
+          await other.goto(`${base}/${href}/edit`);
+        }
+        await other.locator('#f-notes').waitFor();
+        // Meanwhile, on the Budget page:
+        await page.locator(detailSel(GC)).getByRole('button', { name: 'Add invoice' }).click();
+        await page.fill('#inv-number', 'E2E-TAB-2');
+        await page.fill('#inv-amount', '777');
+        await page.keyboard.press('Enter');
+        await toast(`Invoice added to ${GC}`);
+        await settle();
+        // The form in the other tab still holds the old invoice list; change only the notes and save.
+        await other.locator('#f-notes').fill('Edited in another tab while an invoice was added');
+        await other.getByRole('button', { name: 'Save changes' }).first().click();
+        await other.waitForURL(/\/budget\/[^/]+$/);
+        await settle();
+        await page.reload();
+        await page.locator(`[data-budget-project="${P1}"] tr.code-row`).first().waitFor();
+        const row = await readRow(GC);
+        const detail = await openRow(GC);
+        const kept = (await detail.locator('[data-invoice]', { hasText: 'E2E-TAB-2' }).count()) === 1;
+        const notes = (await other.locator('main').innerText()).includes('Edited in another tab');
+        if (kept) {
+          const line = detail.locator('[data-invoice]', { hasText: 'E2E-TAB-2' });
+          await line.getByRole('button', { name: /^Remove invoice/ }).click();
+          await line.getByRole('button', { name: 'Yes, remove' }).click();
+          await toast(`Invoice removed from ${GC}`);
+          await settle();
+        }
+        if (!notes) return 'the notes change was not saved';
+        return (kept && near(row.invoiced, gc0.invoiced + 777)) || `invoice ${kept ? 'kept' : 'lost'}, row invoiced ${row.invoiced}`;
+      } finally {
+        await other.close();
+      }
+    });
+  }
 
   /* ---------- 4. costs with no budget line ---------- */
 
@@ -580,6 +668,30 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     await dist.selectOption('05');
     return (await box.inputValue()) === '142-05 Soil & Concrete Tests' || `after changing: "${await box.inputValue()}"`;
   });
+  await check('Typing a search and pressing Enter takes the highlighted match and does not save the form', async () => {
+    await box.fill('');
+    await box.pressSequentially('roof', { delay: 15 });
+    await list.waitFor();
+    const selected = await list.locator('[role="option"][aria-selected="true"]').allInnerTexts();
+    if (selected.length !== 1 || !/7500-01\s+Roofing/.test(selected[0])) return `highlighted: ${selected.join(' / ') || 'nothing'}`;
+    await box.press('Enter');
+    if (!page.url().endsWith('/budget/new')) return 'Enter saved the form';
+    if (await list.count()) return 'list stayed open';
+    return (await box.inputValue()) === '7500-01 Roofing' || `value is "${await box.inputValue()}"`;
+  });
+  await check('Text left in the box that only looks like a company code says it is kept as typed, and offers the company code', async () => {
+    await box.fill('');
+    await box.pressSequentially('plumb', { delay: 15 });
+    await box.press('Tab');
+    if ((await box.inputValue()) !== 'plumb') return `Tab changed the value to "${await box.inputValue()}"`;
+    const note = page.locator('[data-cost-code-note]');
+    const text = (await note.innerText()).replace(/\s+/g, ' ');
+    if (!/Not a company cost code, so it is kept as typed\. Use 15400-01 Plumbing/.test(text)) return `note reads "${text}"`;
+    if (shotsDir) await shot('08a-picker-kept-note-desktop');
+    await note.getByRole('button', { name: 'Use 15400-01 Plumbing' }).click();
+    if ((await box.inputValue()) !== '15400-01 Plumbing') return `value is "${await box.inputValue()}"`;
+    return (await note.count()) === 0 || 'note still shown for a company code';
+  });
   await check('Escape closes the list and nothing else', async () => {
     await box.fill('');
     await box.pressSequentially('roof', { delay: 15 });
@@ -611,13 +723,18 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     ['142 Soil & Concrete Tests', 'General conditions'],
     ['170', 'General conditions'],
     ['8305 Auto Doors', 'Subcontractors'],
-    ['02 Demolition', 'Other'],
-    ['03 05 13 00-0016', 'Other'],
+    ['02 Demolition', 'Subcontractors'],
+    ['01 Temporary fencing', 'General conditions'],
+    ['03 05 13 00-0016', 'Subcontractors'],
+    ['Roofing', 'Subcontractors'],
+    ['Non-profit discount', 'Other'],
+    ['7500 - Roofing', 'Subcontractors'],
   ];
   await check('Budget lines can be saved with old and one-off cost codes', async () => {
     for (const [code] of messy) await createLine(P3, code, 1000);
     const title = await page.locator('h1').first().innerText();
-    return title.trim() === '03 05 13 00-0016' || `detail page is titled "${title}"`;
+    const last = messy[messy.length - 1][0];
+    return title.trim() === last || `detail page is titled "${title}", expected "${last}"`;
   });
   await check('Those codes show on the budget exactly as typed, each in a sensible group', async () => {
     await openBudget(P3);
@@ -629,9 +746,21 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
       if (row.original !== 1000) return `"${code}" budget ${row.original}`;
     }
     if (JSON.stringify(table.order) !== JSON.stringify(['Subcontractors', 'General conditions', 'Profit', 'Other'])) return `groups: ${table.order.join(', ')}`;
-    const gcCodes = table.rows.filter((r) => r.group === 'General conditions' && Number.isFinite(leading(r.code))).map((r) => leading(r.code));
+    // Company codes in number order; custom text (here "01 Temporary fencing") follows them.
+    const gcCodes = table.rows.filter((r) => r.group === 'General conditions' && /^[1-9]\d{1,4}\b/.test(r.code)).map((r) => leading(r.code));
     for (let i = 1; i < gcCodes.length; i++) if (gcCodes[i] < gcCodes[i - 1]) return `general conditions order: ${gcCodes.join(', ')}`;
-    return true;
+    // A plain trade name sorts with the company code it names.
+    const subs = table.rows.filter((r) => r.group === 'Subcontractors').map((r) => r.code);
+    const at = subs.indexOf('Roofing');
+    return (at > 0 && /^7500/.test(subs[at - 1])) || `subcontractors run ${subs.join(' | ')}`;
+  });
+  await check('Two spellings of one code are shown exactly as typed and point at each other', async () => {
+    const odd = await page.locator(`${rowSel('7500 - Roofing')} td.pin`).innerText();
+    const std = await page.locator(`${rowSel('7500-01 Roofing')} td.pin`).innerText();
+    if (!/^7500 - Roofing/.test(odd)) return `row reads "${odd}"`;
+    if (!/Same code as another row, written differently/.test(odd) || !/Same code as another row/.test(std)) return 'rows do not point at each other';
+    const note = (await (await openRow('7500 - Roofing')).locator('[data-similar-note]').innerText()).replace(/\s+/g, ' ');
+    return /Written differently from “7500-01 Roofing”/.test(note) || `detail reads "${note}"`;
   });
   await shot('09-old-codes-desktop', { fullPage: true });
   await check('Opening and saving an item does not rewrite its cost code', async () => {
@@ -658,6 +787,28 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     return (codes.includes('142 Soil & Concrete Tests') && codes.includes('03 05 13 00-0016') && !codes.includes('142-02 Soil & Concrete Tests')) || codes.join(' | ');
   });
 
+  await check('An approved change order line with no cost code is projected at its own amount, so the margin does not move', async () => {
+    await openBudget(P3);
+    const tilesBefore = await readTiles();
+    await page.goto(`${base}/#/p/${P3}/changeOrders/new`);
+    await page.locator('#f-title').fill('Budget test uncoded change');
+    await page.locator('#f-status').selectOption('Approved');
+    await page.locator('#f-markupPct').fill('0');
+    await page.locator('#f-lineItems').getByRole('button', { name: 'Add row' }).click();
+    await page.locator('#f-lineItems-0-description').fill('Extra work, code to follow');
+    await page.locator('#f-lineItems-0-qty').fill('1');
+    await page.locator('#f-lineItems-0-unitCost').fill('20000');
+    await page.getByRole('button', { name: /^Create / }).first().click();
+    await page.waitForURL(/\/changeOrders\/(?!new)[^/]+$/);
+    await settle();
+    await openBudget(P3);
+    const tilesAfter = await readTiles();
+    const row = await readRow('(no cost code)');
+    if (!row || row.approved !== 20000 || row.revised !== 20000 || row.projected !== 20000 || row.variance !== 0) return `row: ${JSON.stringify(row)}`;
+    if (!near(money(tile(tilesAfter, 'Revised contract').value), money(tile(tilesBefore, 'Revised contract').value) + 20000)) return 'contract did not grow';
+    if (await page.locator('[data-estimate]').count()) return 'marked as an estimate with no uncoded commitments';
+    return money(tile(tilesAfter, 'Projected margin').value) === money(tile(tilesBefore, 'Projected margin').value) || `margin went from ${tile(tilesBefore, 'Projected margin').value} to ${tile(tilesAfter, 'Projected margin').value}`;
+  });
   await check('A commitment with no cost code gets its own row and is not added to projected cost a second time', async () => {
     await openBudget(P3);
     const before = (await readTable()).total;
@@ -674,10 +825,43 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     const row = table.rows.find((r) => r.code === '(no cost code)');
     if (!row || row.group !== 'Other' || row.committed !== 500000) return `row: ${JSON.stringify(row)}`;
     if (row.unbudgeted) return 'the no cost code row is offered a budget line';
-    if (row.projected !== 0 || !near(table.total.projected, before.projected, 2)) return `projected cost went from ${before.projected} to ${table.total.projected}`;
+    if (row.projected !== 20000 || !near(table.total.projected, before.projected, 2)) return `projected cost went from ${before.projected} to ${table.total.projected} (row ${row.projected})`;
     if (!near(table.total.committed, before.committed + 500000, 2)) return `committed total ${table.total.committed}`;
     const note = (await (await openRow('(no cost code)')).innerText()).replace(/\s+/g, ' ');
-    return /These items have no cost code.*\$500,000 of them is counted against the budget of cost codes that have nothing committed yet/.test(note) || `detail reads "${note.slice(0, 200)}"`;
+    return (
+      /These items have no cost code.*\$500,000 of the commitments is counted against the open budget of subcontract, material and equipment cost codes that have nothing committed yet/.test(note) || `detail reads "${note.slice(0, 260)}"`
+    );
+  });
+  await check('While commitments have no cost code, the margin tile and the total row say the figure is an estimate', async () => {
+    const margin = tile(await readTiles(), 'Projected margin');
+    if (!/Estimate: \$500,000 of commitments have no cost code/.test(margin.sub)) return `tile reads "${margin.sub}"`;
+    const total = await page.locator('tr[data-total] td.pin').innerText();
+    return /Estimate: \$500,000 of commitments have no cost code/.test(total) || `total row reads "${total}"`;
+  });
+  await shot('09a-estimate-desktop', { fullPage: true });
+  await check('Commitments with no cost code are never set against the company’s own labour or general conditions', async () => {
+    // Push the uncoded commitments past all the open subcontract, material and equipment budget: the rest must
+    // show in projected cost, not disappear into the superintendent, PM, permits and general conditions lines.
+    const before = await readTable();
+    const OWN = ['60-05 Bonds', '103-05 General Conditions', '106-05 Permits', '500-05 Superintendent', '550-05 PM', 'GC - Bond (1%)', '01 Temporary fencing'];
+    const open = (r) => (r.committed || r.pendingCommit || r.group === 'Profit' || r.code === '(no cost code)' ? 0 : Math.max(0, r.projected - r.invoiced));
+    const ownOpen = before.rows.filter((r) => OWN.includes(r.code)).reduce((sum, r) => sum + open(r), 0);
+    const boughtOpen = before.rows.filter((r) => !OWN.includes(r.code)).reduce((sum, r) => sum + open(r), 0) + 20000; // + the uncoded change order line
+    if (!(ownOpen > 0)) return 'the roof job has no open general conditions budget to test with';
+    await page.goto(`${base}/#/p/${P3}/commitments/new`);
+    await page.locator('#f-title').fill('Budget test second commitment');
+    await page.locator('#f-companyId').selectOption('co_roof');
+    await page.locator('#f-status').selectOption('Executed');
+    await page.locator('#f-originalValue').fill('300000');
+    await page.getByRole('button', { name: /^Create / }).first().click();
+    await page.waitForURL(/\/commitments\/(?!new)[^/]+$/);
+    await settle();
+    await openBudget(P3);
+    const table = await readTable();
+    const row = table.rows.find((r) => r.code === '(no cost code)');
+    const want = 20000 + 800000 - Math.min(800000, boughtOpen);
+    if (!near(row.projected, want, 2)) return `row projected ${row.projected}, expected ${want} (open bought-out budget ${boughtOpen}, own ${ownOpen})`;
+    return near(table.total.projected, before.total.projected + 800000 - 500000 - (Math.min(800000, boughtOpen) - 500000), 2) || `total projected ${table.total.projected}`;
   });
   await check('A cost code that only a change order uses is listed with no budget line, without the red Unbudgeted flag', async () => {
     await page.goto(`${base}/#/p/${P3}/changeOrders/new`);
@@ -746,6 +930,43 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     return true;
   });
   await shot('11-budget-line-page-desktop', { fullPage: true });
+  await check('A profit line page shows no % complete, the same as the Budget page', async () => {
+    await openBudget(P1);
+    await (await openRow('95000-05 Projected Profit')).getByRole('link', { name: 'Open the budget line' }).click();
+    await page.locator('h1', { hasText: '95000-05 Projected Profit' }).waitFor();
+    const text = (await page.locator('main').innerText()).replace(/\s+/g, ' ');
+    return (text.includes('% complete —') && !text.includes('% complete 0%')) || 'page shows a % complete for profit';
+  });
+  await check('The typed % complete on the budget line form stays within 0 to 100', async () => {
+    const id = page.url().split('/').pop();
+    await page.goto(`${base}/#/p/${P1}/budget/${id}/edit`);
+    const pct = page.locator('#f-percentComplete');
+    await pct.fill('150');
+    if ((await pct.inputValue()) !== '100') return `150 became "${await pct.inputValue()}"`;
+    await pct.fill('-5');
+    await page.locator('#f-notes').click();
+    const low = await pct.inputValue();
+    await page.getByRole('link', { name: 'Cancel' }).first().click();
+    await page.waitForURL((u) => !String(u).endsWith('/edit'));
+    await page.locator('h1:not(:has-text("Edit "))').first().waitFor();
+    return low === '0' || `-5 became "${low}"`;
+  });
+  await check('A credit never shows a negative % complete', async () => {
+    await openBudget(P1);
+    const detail = await openRow('4200-01 Masonry');
+    await detail.getByRole('button', { name: 'Add invoice' }).click();
+    await page.fill('#inv-amount', '-500.55');
+    await page.fill('#inv-note', 'Test credit');
+    await page.keyboard.press('Enter');
+    await toast('Invoice added to 4200-01 Masonry');
+    const row = await readRow('4200-01 Masonry');
+    const ok = row.invoiced < 0 && row.percent === 0;
+    const line = detail.locator('[data-invoice]', { hasText: 'Test credit' });
+    await line.getByRole('button', { name: /^Remove invoice/ }).click();
+    await line.getByRole('button', { name: 'Yes, remove' }).click();
+    await toast('Invoice removed from 4200-01 Masonry');
+    return ok || `row shows ${row.invoiced} invoiced and ${row.percent}%`;
+  });
 
   /* ---------- 8. phone ---------- */
 
@@ -771,6 +992,31 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     return /Midwest Mechanical/.test(label) || 'sub / vendor is not shown under the cost code';
   });
   await shot('12-budget-phone-scrolled-light', { top: false });
+  await check('Phone: the column headings stay in view under the app bar, lined up with the columns, when the table is scrolled', async () => {
+    const scroller = page.locator('[data-budget-scroller]');
+    if (await page.locator('[data-budget-floating-header]').count()) return 'headings copied before the table is scrolled';
+    await page.locator(rowSel('9650-01 Resilient Flooring')).evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await page.waitForTimeout(200);
+    const down = await floatingHeadings();
+    if (!down) return 'no headings in view after scrolling down';
+    if (!near(down.top, down.bar, 1)) return `headings at ${down.top}, app bar ends at ${down.bar}`;
+    if (!near(down.pin[0], down.pin[1], 1) || !near(down.invoiced[0], down.invoiced[1], 1)) return `not lined up: ${JSON.stringify(down)}`;
+    await scroller.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+    await page.waitForTimeout(200);
+    const side = await floatingHeadings();
+    await shot('12a-budget-phone-scrolled-headings-light', { top: false });
+    if (!near(side.pin[0], side.pin[1], 1) || !near(side.variance[0], side.variance[1], 1)) return `not lined up after scrolling sideways: ${JSON.stringify(side)}`;
+    await scroller.evaluate((el) => el.scrollTo({ left: 0 }));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(200);
+    return (await page.locator('[data-budget-floating-header]').count()) === 0 || 'headings copy stays after scrolling back up';
+  });
+  await check('Phone: the remove invoice button is a comfortable size to tap', async () => {
+    const detail = await openRow('156-02 Dumpsters');
+    const b = await detail.locator('[data-invoice] button').first().boundingBox();
+    await page.locator(`${rowSel('156-02 Dumpsters')} button[aria-expanded]`).click();
+    return (b.width >= 38 && b.height >= 38) || `button is ${b.width}x${b.height}`;
+  });
   await check('Phone: an opened row fits the screen with its actions', async () => {
     await page.locator('[data-budget-scroller]').evaluate((el) => el.scrollTo({ left: 0 }));
     const detail = await openRow(GC);
@@ -803,6 +1049,20 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
   await check('Dark theme is applied from the system setting', async () => {
     const [r, g, b] = await page.evaluate(() => (getComputedStyle(document.body).backgroundColor.match(/[\d.]+/g) || []).slice(0, 3).map(Number));
     return r + g + b < 200 || `background is rgb(${r}, ${g}, ${b})`;
+  });
+  await check('Phone: the cost code box inside a change order line is wide enough to read', async () => {
+    await page.goto(`${base}/#/p/${P1}/changeOrders/new`);
+    await page.locator('#f-title').waitFor();
+    await page.locator('#f-lineItems').getByRole('button', { name: 'Add row' }).click();
+    const cell = page.locator('#f-lineItems input[role="combobox"]').first();
+    await cell.click();
+    await cell.pressSequentially('masonry', { delay: 15 });
+    await cell.press('Enter');
+    const [width, client, scroll] = await cell.evaluate((el) => [el.getBoundingClientRect().width, el.clientWidth, el.scrollWidth]);
+    if ((await cell.inputValue()) !== '4200-01 Masonry') return `value is "${await cell.inputValue()}"`;
+    await cell.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'start' }));
+    await shot('17a-picker-in-table-phone-dark', { top: false });
+    return (width >= 170 && scroll <= client + 1) || `box is ${width}px wide, text needs ${scroll}px`;
   });
   await check('Phone: the picker list stays on screen', async () => {
     await page.goto(`${base}/#/p/${P1}/budget/new`);

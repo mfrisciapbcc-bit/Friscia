@@ -22,6 +22,26 @@ function contactOptions(data: AppData, projectId: string | undefined, current: u
 
 const toNum = (s: string) => (s === '' ? '' : Number(s));
 
+/**
+ * Keeps a typed number within the field's limits. While typing, only limits that a number on its way to
+ * a good value can never cross are applied (the highest value, and a lowest value of 0 or less), so the
+ * keyboard is never fought; the rest is applied when the person leaves the box.
+ */
+const clampTo = (field: FieldDef, v: unknown, typing = false): unknown => {
+  if (v === '' || v == null || !isFinite(Number(v))) return v;
+  let n = Number(v);
+  if (field.min !== undefined && (!typing || field.min <= 0)) n = Math.max(field.min, n);
+  if (field.max !== undefined && (!typing || field.max >= 0)) n = Math.min(field.max, n);
+  return n === Number(v) ? v : n;
+};
+
+/**
+ * The least width of each kind of column in a table field. Set as an inline style because the app's
+ * global `* { min-width: 0 }` rule outranks Tailwind's min-width utilities, so they never applied and
+ * a phone squeezed every box (the cost code picker to a sliver).
+ */
+const columnMinWidth = (c: FieldDef) => (c.type === 'costCode' ? 250 : c.type === 'text' ? 180 : c.type === 'number' ? 84 : 130);
+
 interface Props {
   field: FieldDef;
   value: unknown;
@@ -43,7 +63,20 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
     case 'textarea':
       return <textarea {...common} className={cls} rows={compact ? 2 : 4} value={String(v)} onChange={(e) => onChange(e.target.value)} placeholder={field.placeholder} />;
     case 'number':
-      return <input {...common} type="number" inputMode="decimal" className={cx(cls, 'tnum')} value={v === '' ? '' : String(v)} onChange={(e) => onChange(toNum(e.target.value))} placeholder={field.placeholder} />;
+      return (
+        <input
+          {...common}
+          type="number"
+          inputMode="decimal"
+          min={field.min}
+          max={field.max}
+          className={cx(cls, 'tnum')}
+          value={v === '' ? '' : String(v)}
+          onChange={(e) => onChange(clampTo(field, toNum(e.target.value), true))}
+          onBlur={() => clampTo(field, v) !== v && onChange(clampTo(field, v))}
+          placeholder={field.placeholder}
+        />
+      );
     case 'currency':
       return (
         <div className="relative">
@@ -54,7 +87,18 @@ export function FieldInput({ field, value, onChange, ctx, projectId, id, invalid
     case 'percent':
       return (
         <div className="relative">
-          <input {...common} type="number" inputMode="decimal" step="0.1" className={cx(cls, 'pr-7 tnum')} value={v === '' ? '' : String(v)} onChange={(e) => onChange(toNum(e.target.value))} />
+          <input
+            {...common}
+            type="number"
+            inputMode="decimal"
+            step="0.1"
+            min={field.min}
+            max={field.max}
+            className={cx(cls, 'pr-7 tnum')}
+            value={v === '' ? '' : String(v)}
+            onChange={(e) => onChange(clampTo(field, toNum(e.target.value), true))}
+            onBlur={() => clampTo(field, v) !== v && onChange(clampTo(field, v))}
+          />
           <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-muted">%</span>
         </div>
       );
@@ -196,13 +240,7 @@ function TableEditor({ field, value, onChange, ctx, projectId, id }: { field: Fi
             {rows.map((row, i) => (
               <tr key={i}>
                 {cols.map((c) => (
-                  <td
-                    key={c.key}
-                    className={cx(
-                      'p-1.5!',
-                      c.type === 'costCode' ? 'min-w-[250px]' : c.type === 'text' ? 'min-w-[180px]' : c.type === 'number' ? 'w-24 min-w-[84px]' : 'min-w-[130px]',
-                    )}
-                  >
+                  <td key={c.key} className={cx('p-1.5!', c.type === 'number' && 'w-24')} style={{ minWidth: columnMinWidth(c) }}>
                     <FieldInput field={c} value={row[c.key]} onChange={(v) => set(i, c.key, v)} ctx={ctx} projectId={projectId} id={`${id}-${i}-${c.key}`} compact />
                   </td>
                 ))}

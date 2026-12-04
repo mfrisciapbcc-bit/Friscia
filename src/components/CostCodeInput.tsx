@@ -5,13 +5,15 @@ import {
   DISTRIBUTION_CODES,
   compareCostCodes,
   costCodeParts,
-  costCodeTextMatches,
+  costCodeTextScore,
   distributionName,
   formatCostCode,
   isStandardCostCode,
   normalizeCostCode,
+  PBCC_CODES,
   parseCostCode,
   pbccCode,
+  pbccCodeForText,
   searchPbccCodes,
   standardCostCode,
 } from '../lib/costCodes';
@@ -85,8 +87,12 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
       out.push({ key: `tidy:${tidy}`, value: tidy, section: 'tidy', ...costCodeParts(tidy), hint: 'Use this' });
     }
     const used = new Set<string>();
-    for (const code of onBudget) {
-      if (needle && !costCodeTextMatches(code, needle)) continue;
+    // Codes on the budget that match the search, best match first (a tie keeps company order).
+    const budgetHits = onBudget
+      .map((code, i) => ({ code, i, score: needle ? costCodeTextScore(code, needle) : 0 }))
+      .filter((x): x is { code: string; i: number; score: number } => x.score !== null)
+      .sort((a, b) => a.score - b.score || a.i - b.i);
+    for (const { code } of budgetHits) {
       used.add(code);
       out.push({ key: `budget:${code}`, value: code, section: 'budget', ...costCodeParts(code), hint: 'On budget' });
     }
@@ -97,6 +103,20 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
     }
     return out;
   }, [value, typed, onBudget]);
+
+  // Once the person is typing, the best match is highlighted, so Enter takes it.
+  const highlighted = active >= 0 && active < options.length ? active : typed && options.length ? 0 : -1;
+
+  // Text left in the box that is not a company cost code is kept exactly as typed. When it looks like
+  // one ("roof", "142 Soil & Concrete Tests"), say so under the box and offer the company spelling.
+  const suggestion = useMemo(() => {
+    const current = value.trim();
+    if (!current || onBudget.includes(current)) return null;
+    if (parseCostCode(current)) return isStandardCostCode(current) ? null : { kind: 'spelling' as const, value: normalizeCostCode(current) };
+    const named = pbccCodeForText(current);
+    const hits = named ? [named] : searchPbccCodes(current);
+    return hits.length && hits.length < PBCC_CODES.length ? { kind: 'custom' as const, value: standardCostCode(hits[0]!) } : null;
+  }, [value, onBudget]);
 
   /* ----- where the list goes: under the box, or above it when there is no room ----- */
   const reposition = useCallback(() => {
@@ -131,8 +151,8 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
   }, [open, reposition]);
 
   useEffect(() => {
-    if (open && active >= 0) list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [open, active]);
+    if (open && highlighted >= 0) list.current?.querySelector(`[data-index="${highlighted}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [open, highlighted]);
 
   const skipFocus = useRef(false);
   const show = () => {
@@ -168,10 +188,12 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
       }
       if (!options.length) return;
       const step = e.key === 'ArrowDown' ? 1 : -1;
-      setActive((a) => (a < 0 ? (step > 0 ? 0 : options.length - 1) : (a + step + options.length) % options.length));
-    } else if (e.key === 'Enter' && open && active >= 0 && options[active]) {
+      setActive(highlighted < 0 ? (step > 0 ? 0 : options.length - 1) : (highlighted + step + options.length) % options.length);
+    } else if (e.key === 'Enter' && open) {
+      // With the list open, Enter only ever deals with the list: it never saves the form behind it.
       e.preventDefault();
-      choose(options[active]);
+      if (highlighted >= 0 && options[highlighted]) choose(options[highlighted]);
+      else hide();
     } else if (e.key === 'Escape' && open) {
       // Close the list only, not the dialog the field may be sitting in.
       e.preventDefault();
@@ -201,67 +223,88 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
 
   let lastSection: Option['section'] | '' = '';
 
-  return (
-    <div ref={anchor} className={cx('flex', compact ? 'gap-1' : 'flex-col gap-2 sm:flex-row')}>
-      <input
-        ref={input}
-        id={id}
-        role="combobox"
-        aria-autocomplete="list"
-        aria-expanded={open}
-        aria-controls={listId}
-        aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
-        aria-invalid={invalid || undefined}
-        autoComplete="off"
-        spellCheck={false}
-        className={cx('input min-w-0 flex-1', compact && 'input-sm')}
-        value={value}
-        // In a table row the box is narrow, so the whole cost code is also there on hover.
-        title={compact && value ? value : undefined}
-        placeholder={compact ? 'Number or name' : 'Search by number or name, e.g. 7500 or roofing'}
-        onChange={(e) => {
-          onChange(e.target.value);
-          setTyped(true);
-          setActive(-1);
-          setOpen(true);
-        }}
-        onFocus={show}
-        onMouseDown={show}
-        onKeyDown={onKeyDown}
-        onBlur={(e) => {
-          if (!list.current?.contains(e.relatedTarget as Node | null)) hide();
-        }}
-      />
+  const noteId = `${listId}-note`;
 
-      {compact ? (
-        <span className="relative shrink-0">
-          <select
-            className="peer absolute inset-0 z-[1] h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
-            aria-label={distLabel}
-            title={parsed?.dist ? `${parsed.dist} ${distributionName(parsed.dist)}` : distLabel}
-            value={parsed?.dist ?? ''}
-            disabled={!parsed}
-            onChange={(e) => setDist(e.target.value)}
-          >
+  return (
+    <div>
+      <div ref={anchor} className={cx('flex', compact ? 'gap-1' : 'flex-col gap-2 sm:flex-row')}>
+        <input
+          ref={input}
+          id={id}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={listId}
+          aria-activedescendant={open && highlighted >= 0 ? `${listId}-${highlighted}` : undefined}
+          aria-describedby={!open && suggestion ? noteId : undefined}
+          aria-invalid={invalid || undefined}
+          autoComplete="off"
+          spellCheck={false}
+          className={cx('input min-w-0 flex-1', compact && 'input-sm')}
+          value={value}
+          // In a table row the box is narrow, so the whole cost code is also there on hover.
+          title={compact && value ? value : undefined}
+          placeholder={compact ? 'Number or name' : 'Search by number or name, e.g. 7500 or roofing'}
+          onChange={(e) => {
+            onChange(e.target.value);
+            setTyped(true);
+            setActive(-1);
+            setOpen(true);
+          }}
+          onFocus={show}
+          onMouseDown={show}
+          onKeyDown={onKeyDown}
+          onBlur={(e) => {
+            if (!list.current?.contains(e.relatedTarget as Node | null)) hide();
+          }}
+        />
+
+        {compact ? (
+          <span className="relative shrink-0">
+            <select
+              className="peer absolute inset-0 z-[1] h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
+              aria-label={distLabel}
+              title={parsed?.dist ? `${parsed.dist} ${distributionName(parsed.dist)}` : distLabel}
+              value={parsed?.dist ?? ''}
+              disabled={!parsed}
+              onChange={(e) => setDist(e.target.value)}
+            >
+              {distOptions}
+            </select>
+            <span
+              aria-hidden
+              className={cx(
+                'input input-sm flex h-full w-[3.5rem] items-center justify-between gap-0.5 px-2! tnum peer-focus-visible:border-brand peer-focus-visible:shadow-[0_0_0_3px_color-mix(in_oklab,var(--color-brand)_22%,transparent)]',
+                !parsed && 'text-muted opacity-60',
+              )}
+            >
+              {parsed?.dist || '—'}
+              <ChevronDown size={13} className="shrink-0 text-muted" />
+            </span>
+          </span>
+        ) : (
+          <select className="input sm:w-[15.5rem] sm:shrink-0" aria-label={distLabel} value={parsed?.dist ?? ''} disabled={!parsed} onChange={(e) => setDist(e.target.value)}>
             {distOptions}
           </select>
-          <span
-            aria-hidden
-            className={cx(
-              'input input-sm flex h-full w-[3.5rem] items-center justify-between gap-0.5 px-2! tnum peer-focus-visible:border-brand peer-focus-visible:shadow-[0_0_0_3px_color-mix(in_oklab,var(--color-brand)_22%,transparent)]',
-              !parsed && 'text-muted opacity-60',
-            )}
-          >
-            {parsed?.dist || '—'}
-            <ChevronDown size={13} className="shrink-0 text-muted" />
-          </span>
-        </span>
-      ) : (
-        <select className="input sm:w-[15.5rem] sm:shrink-0" aria-label={distLabel} value={parsed?.dist ?? ''} disabled={!parsed} onChange={(e) => setDist(e.target.value)}>
-          {distOptions}
-        </select>
-      )}
+        )}
+      </div>
 
+      {!open && suggestion && (
+        <p id={noteId} className={cx('mt-1 leading-snug text-ink-2', compact ? 'text-[12px]' : 'text-[13px]')} data-cost-code-note={suggestion.kind}>
+          {suggestion.kind === 'custom' ? 'Not a company cost code, so it is kept as typed.' : 'Kept as typed. The company list writes it differently.'}{' '}
+          <button
+            type="button"
+            className="focus-ring -my-1 rounded py-1 font-semibold text-brand hover:underline"
+            onClick={() => {
+              onChange(suggestion.value);
+              skipFocus.current = true;
+              input.current?.focus();
+            }}
+          >
+            Use {suggestion.value}
+          </button>
+        </p>
+      )}
       {open &&
         place &&
         createPortal(
@@ -290,8 +333,8 @@ export function CostCodeInput({ id, value, onChange, budgetCodes, compact, inval
                     id={`${listId}-${i}`}
                     data-index={i}
                     role="option"
-                    aria-selected={i === active}
-                    className={cx('flex cursor-pointer items-baseline gap-2.5 px-3 py-2 text-[14px] leading-snug', i === active ? 'bg-brand-soft' : 'hover:bg-surface-2')}
+                    aria-selected={i === highlighted}
+                    className={cx('flex cursor-pointer items-baseline gap-2.5 px-3 py-2 text-[14px] leading-snug', i === highlighted ? 'bg-brand-soft' : 'hover:bg-surface-2')}
                     onMouseEnter={() => setActive(i)}
                     onClick={() => choose(o)}
                   >

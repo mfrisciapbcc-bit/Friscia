@@ -30,12 +30,12 @@ const NOTES: { term: string; text: string }[] = [
   },
   {
     term: '% complete',
-    text: 'The % typed on the budget line (marked with a pencil). When none is typed, invoiced divided by revised budget. Red means over 100%, or more invoiced than budgeted. Subtotals and the total weigh every cost code by its money and leave profit out.',
+    text: 'The % typed on the budget line (marked with a pencil), from 0 to 100. When none is typed, invoiced divided by revised budget, never below 0%. When a cost code is on several budget lines and only some have a typed %, each of those counts its % of its own budget and the rest of the budget counts what has been invoiced. Red means over 100%, or more invoiced than budgeted. Subtotals and the total weigh every cost code by its money and leave profit out.',
   },
   { term: 'Remaining', text: 'Revised budget minus invoiced.' },
   {
     term: 'Projected cost',
-    text: 'Where a cost code is bought out: committed plus pending commitments. Where it is not: the revised budget. It is never less than what has already been invoiced. Profit is not a cost, so it has none. Commitments with no cost code are counted against the budget of cost codes that have nothing committed yet.',
+    text: 'Where a cost code is bought out: committed plus pending commitments. Where it is not: the revised budget. It is never less than what has already been invoiced. Profit is not a cost, so it has none. Commitments with no cost code are counted against the open budget of subcontract, material and equipment cost codes that have nothing committed yet (never against the company’s own labour or general conditions), and only what is left over is added; while there are any, projected cost and margin are marked as an estimate. Budget lines and change-order lines with no cost code are projected at their revised budget, like any other cost code.',
   },
   { term: 'Over / under', text: 'Revised budget minus projected cost. Green with a plus is money left; red is over budget.' },
 ];
@@ -112,7 +112,7 @@ export function BudgetPage() {
   const allOpen = rows.length > 0 && rows.every((r) => expanded.has(r.code));
 
   return (
-    <div>
+    <div data-budget-project={project.id}>
       <PageHeader
         eyebrow={`${project.number} · ${project.name}`}
         icon={<Wallet size={28} />}
@@ -140,7 +140,23 @@ export function BudgetPage() {
         />
         <Stat label="Committed" value={fmtMoney(totals.committed)} sub={share(totals.committed)} to={`/p/${project.id}/commitments`} />
         <Stat label="Invoiced to date" value={fmtMoney(totals.invoiced)} sub={share(totals.invoiced)} tone={totals.costBudget > 0 && totals.invoiced > totals.costBudget ? 'danger' : undefined} />
-        <Stat label="Projected margin" value={fmtMoney(margin)} tone={margin < 0 ? 'danger' : 'ok'} sub={contract.revised ? `${((margin / contract.revised) * 100).toFixed(1)}% of revised contract` : undefined} />
+        <Stat
+          label="Projected margin"
+          value={fmtMoney(margin)}
+          tone={margin < 0 ? 'danger' : 'ok'}
+          sub={
+            summary.uncoded.commitments > 0 ? (
+              <>
+                {contract.revised ? `${((margin / contract.revised) * 100).toFixed(1)}% of revised contract. ` : ''}
+                <span className="font-semibold text-ink" data-estimate>
+                  Estimate: {fmtMoney(summary.uncoded.commitments)} of commitments have no cost code
+                </span>
+              </>
+            ) : contract.revised ? (
+              `${((margin / contract.revised) * 100).toFixed(1)}% of revised contract`
+            ) : undefined
+          }
+        />
       </div>
 
       <Panel

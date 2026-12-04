@@ -64,6 +64,9 @@ export interface FieldDef {
   section?: string;
   /** Hide from the create/edit form (e.g. values set by workflow). */
   readOnly?: boolean;
+  /** For number and percent fields: the lowest and highest value accepted; the box keeps what is typed within them. */
+  min?: number;
+  max?: number;
 }
 
 export type Tone = 'gray' | 'blue' | 'amber' | 'green' | 'red' | 'violet' | 'teal';
@@ -645,7 +648,7 @@ const BUDGET: ToolDef = {
     { key: 'costCode', label: 'Cost code', type: 'costCode', required: true, span: 4, help: 'Search the company cost codes by number or name. Anything else you type is kept exactly as typed.' },
     { key: 'companyId', label: 'Sub / vendor', type: 'company', span: 2 },
     { key: 'originalBudget', label: 'Original budget', type: 'currency', required: true, span: 2 },
-    { key: 'percentComplete', label: 'Typed % complete', type: 'percent', span: 2, help: 'Optional. Leave blank and it is worked out from what has been invoiced.' },
+    { key: 'percentComplete', label: 'Typed % complete', type: 'percent', span: 2, min: 0, max: 100, help: 'Optional, 0 to 100. Leave blank and it is worked out from what has been invoiced.' },
     {
       key: 'invoices',
       label: 'Invoices',
@@ -667,7 +670,16 @@ const BUDGET: ToolDef = {
     { key: 'committed', label: 'Committed', kind: 'currency', value: budgetFigure((row) => row.committed) },
     { key: 'invoicedHere', label: 'Invoices on this line', kind: 'currency', value: (r) => lineInvoices(r).reduce((s, i) => s + i.amount, 0) },
     { key: 'invoiced', label: 'Invoiced to date', kind: 'currency', value: budgetFigure((row) => row.invoiced) },
-    { key: 'percentShown', label: '% complete', kind: 'percent', value: budgetFigure((row) => roundPercent(row.percentComplete ?? 0)) },
+    {
+      key: 'percentShown',
+      label: '% complete',
+      kind: 'text',
+      // Blank, like the Budget page, when there is nothing to measure against (no revised budget, or a profit line).
+      value: (r, ctx) => {
+        const pct = budgetRowForLine(ctx.data, r, ctx.project)?.percentComplete;
+        return pct == null ? '' : `${roundPercent(pct)}%`;
+      },
+    },
     { key: 'remaining', label: 'Remaining', kind: 'currency', value: budgetFigure((row) => row.remaining) },
   ],
   listColumns: ['costCode', 'companyId', 'originalBudget', 'revisedBudget', 'invoiced', 'percentShown', 'remaining'],

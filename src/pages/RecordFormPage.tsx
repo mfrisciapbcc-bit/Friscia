@@ -64,7 +64,10 @@ export function RecordFormPage({ mode }: { mode: 'new' | 'edit' }) {
       const r = createRecord(tool.key, project.id, clean);
       navigate(`/p/${project.id}/${tool.key}/${r.id}`, { replace: true });
     } else if (record) {
-      updateRecord(tool.key, record.id, clean);
+      // Save only what was changed here, so a change someone else made while this form was open
+      // (an invoice added on the Budget page, say) is not overwritten with this form's older copy.
+      const changed = Object.fromEntries(Object.entries(clean).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(initial[k])));
+      updateRecord(tool.key, record.id, changed);
       navigate(`/p/${project.id}/${tool.key}/${record.id}`, { replace: true });
     }
   };

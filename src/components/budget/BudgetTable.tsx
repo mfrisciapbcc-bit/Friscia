@@ -1,7 +1,7 @@
-import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { ChevronRight } from 'lucide-react';
-import { costCodeParts } from '../../lib/costCodes';
-import { plural } from '../../lib/format';
+import { costCodeTextParts } from '../../lib/costCodes';
+import { fmtMoney, plural } from '../../lib/format';
 import { cx } from '../ui';
 import type { BudgetFigures, BudgetRow, BudgetSummary } from './compute';
 import { BudgetRowDetail, type RowActions } from './BudgetRowDetail';
@@ -12,6 +12,69 @@ import './budget.css';
 export const BUDGET_COLUMNS = ['Cost code', 'Sub / vendor', 'Original budget', 'Approved COs', 'Revised budget', 'Committed', 'Invoiced', '% complete', 'Remaining', 'Projected cost', 'Over / under'] as const;
 
 const slugId = (s: string) => s.replace(/[^a-zA-Z0-9]+/g, '-');
+
+/** A column heading, with non-breaking spaces keeping the two short ones on one line. */
+const headingText = (label: string) => (label === '% complete' ? '%\u00a0complete' : label === 'Over / under' ? 'Over\u00a0/ under' : label);
+const headingClass = (i: number) => (i === 0 ? 'pin' : i === 1 ? 'vendor' : 'num');
+
+interface Floating {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  scrollLeft: number;
+  widths: number[];
+}
+
+/**
+ * Keeps the column headings in view while a long table is scrolled. The table scrolls sideways in its own
+ * box (so the cost code column can stay pinned), and a heading inside such a box cannot stick to the
+ * screen; so once the real heading row has gone up under the app bar, a copy of it is drawn just below the
+ * bar, at the same column widths and following the table's sideways scroll.
+ */
+function useFloatingHeader(scroller: RefObject<HTMLDivElement | null>, table: RefObject<HTMLTableElement | null>): Floating | null {
+  const [floating, setFloating] = useState<Floating | null>(null);
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    const tbl = table.current;
+    if (!box || !tbl) return;
+    const appBar = [...document.querySelectorAll('header')].find((h) => ['sticky', 'fixed'].includes(getComputedStyle(h).position));
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const head = tbl.tHead;
+      if (!head) return;
+      const top = Math.max(0, appBar?.getBoundingClientRect().bottom ?? 0);
+      const h = head.getBoundingClientRect();
+      const t = tbl.getBoundingClientRect();
+      const foot = tbl.tFoot?.getBoundingClientRect().height ?? 0;
+      if (h.top >= top || t.bottom - foot < top + h.height) {
+        setFloating((f) => (f ? null : f));
+        return;
+      }
+      const b = box.getBoundingClientRect();
+      const next: Floating = { top, left: b.left, width: box.clientWidth, height: h.height, scrollLeft: box.scrollLeft, widths: [...head.rows[0]!.cells].map((c) => c.getBoundingClientRect().width) };
+      setFloating((f) => (f && JSON.stringify(f) === JSON.stringify(next) ? f : next));
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(update);
+    };
+    update();
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    box.addEventListener('scroll', schedule, { passive: true });
+    const ro = new ResizeObserver(schedule);
+    ro.observe(tbl);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      box.removeEventListener('scroll', schedule);
+      ro.disconnect();
+    };
+  }, [scroller, table]);
+  return floating;
+}
 
 /** The nine figure cells shared by cost code rows, subtotals and the total. */
 function FigureCells({ f, basis, hideProjected }: { f: BudgetFigures; basis?: BudgetRow['percentBasis']; hideProjected?: boolean }) {
@@ -52,19 +115,21 @@ function FigureCells({ f, basis, hideProjected }: { f: BudgetFigures; basis?: Bu
   );
 }
 
+/** The cost code exactly as typed (spaces, dashes and capitals kept), with its number in bold. */
 function CodeLabel({ code }: { code: string }) {
-  const { head, name } = costCodeParts(code);
+  const { head, rest } = costCodeTextParts(code);
   return (
-    <>
+    <span className="whitespace-pre-wrap">
       {head && <span className="font-semibold tnum">{head}</span>}
-      {head && name && ' '}
-      {name && <span className="font-medium">{name}</span>}
-    </>
+      {rest && <span className="font-medium">{rest}</span>}
+    </span>
   );
 }
 
 export function BudgetTable({ summary, projectId, expanded, onToggle, actions }: { summary: BudgetSummary; projectId: string; expanded: ReadonlySet<string>; onToggle: (code: string) => void; actions: RowActions }) {
   const scroller = useRef<HTMLDivElement>(null);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const floating = useFloatingHeader(scroller, tableRef);
   // A row's detail is kept as wide as the visible part of the table, so on a phone it reads without scrolling sideways.
   const [viewWidth, setViewWidth] = useState(0);
   useLayoutEffect(() => {
@@ -88,13 +153,37 @@ export function BudgetTable({ summary, projectId, expanded, onToggle, actions }:
 
   return (
     <div ref={scroller} className="overflow-x-auto" data-budget-scroller>
-      <table className="budget-table">
+      {floating && (
+        <div
+          aria-hidden
+          className="budget-float no-print"
+          data-budget-floating-header
+          style={{ top: floating.top, left: floating.left, width: floating.width, height: floating.height }}
+        >
+          <table className="budget-table" style={{ width: floating.widths.reduce((a, b) => a + b, 0), transform: `translateX(${-floating.scrollLeft}px)` }}>
+            <thead>
+              <tr>
+                {BUDGET_COLUMNS.map((label, i) => (
+                  <th
+                    key={label}
+                    className={headingClass(i)}
+                    // The cost code heading stays put while the rest follow the table sideways, as in the table itself.
+                    style={{ width: floating.widths[i], minWidth: floating.widths[i], maxWidth: floating.widths[i], height: floating.height, transform: i === 0 ? `translateX(${floating.scrollLeft}px)` : undefined }}
+                  >
+                    {headingText(label)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+          </table>
+        </div>
+      )}
+      <table ref={tableRef} className="budget-table">
         <thead>
           <tr>
             {BUDGET_COLUMNS.map((label, i) => (
-              <th key={label} scope="col" className={cx(i === 0 ? 'pin' : i === 1 ? 'vendor' : 'num')}>
-                {/* Non-breaking spaces keep these two short headings on one line. */}
-                {label === '% complete' ? '%\u00a0complete' : label === 'Over / under' ? 'Over\u00a0/ under' : label}
+              <th key={label} scope="col" className={headingClass(i)}>
+                {headingText(label)}
               </th>
             ))}
           </tr>
@@ -136,6 +225,11 @@ export function BudgetTable({ summary, projectId, expanded, onToggle, actions }:
                           <span className="min-w-0 break-words">
                             <CodeLabel code={r.code} />
                             {r.vendor && <span className="mt-0.5 block text-[12px] font-normal text-muted sm:hidden">{r.vendor}</span>}
+                            {r.similarTo.length > 0 && (
+                              <span className="mt-0.5 block text-[12px] font-semibold text-ink-2" data-similar>
+                                Same code as another row, written differently
+                              </span>
+                            )}
                             {!r.lineId &&
                               r.hasCode &&
                               (hasCosts(r) ? (
@@ -169,7 +263,14 @@ export function BudgetTable({ summary, projectId, expanded, onToggle, actions }:
         </tbody>
         <tfoot>
           <tr data-total>
-            <td className="pin">Total</td>
+            <td className="pin">
+              Total
+              {summary.uncoded.commitments > 0 && (
+                <span className="mt-0.5 block text-[12px] font-normal text-ink-2" data-estimate>
+                  Estimate: {fmtMoney(summary.uncoded.commitments)} of commitments have no cost code
+                </span>
+              )}
+            </td>
             <td className="vendor" />
             <FigureCells f={totals} />
           </tr>

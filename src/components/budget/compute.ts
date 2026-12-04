@@ -1,6 +1,6 @@
 import type { AppData, Project, ToolRecord } from '../../lib/types';
 import { changeOrderTotal, tableRows } from '../../lib/tools';
-import { COST_CODE_GROUPS, compareCostCodes, costCodeGroup, type CostCodeGroup } from '../../lib/costCodes';
+import { COST_CODE_GROUPS, compareCostCodes, costCodeGroup, costCodeIsBoughtOut, costCodeLooseKey, type CostCodeGroup } from '../../lib/costCodes';
 
 /**
  * The budget roll-up. Everything the Budget page, the project home page, a budget
@@ -18,8 +18,11 @@ const PENDING_CO = ['Draft', 'Pending Pricing', 'Submitted'];
 /** The row that collects items with a blank cost code. */
 export const NO_COST_CODE = '(no cost code)';
 
-/** How a row's % complete was arrived at. */
-export type PercentBasis = 'typed' | 'invoiced' | 'none';
+/**
+ * How a row's % complete was arrived at: typed on the budget line, worked out from invoices,
+ * both (the cost code is on several budget lines and only some have a typed %), or not at all.
+ */
+export type PercentBasis = 'typed' | 'invoiced' | 'mixed' | 'none';
 
 /** One invoice logged on a budget line. */
 export interface BudgetInvoice {
@@ -84,8 +87,8 @@ export interface BudgetFigures {
   remaining: number;
   /**
    * Percent complete, 0 to 100 or more. For a row: the % typed on the budget line,
-   * otherwise invoiced divided by revised budget. For a subtotal or total: weighted
-   * by money across the cost codes, leaving profit out. Null when it cannot be worked out.
+   * otherwise invoiced divided by revised budget (never below 0). For a subtotal or total:
+   * weighted by money across the cost codes, leaving profit out. Null when it cannot be worked out.
    */
   percentComplete: number | null;
   /** True when more has been invoiced than the revised budget allows. */
@@ -106,7 +109,7 @@ export interface BudgetRow extends BudgetFigures {
   companyId?: string;
   /** Name to show: the budget line's sub / vendor, else whoever holds the commitments. */
   vendor: string;
-  /** The % typed on the budget line, if any. */
+  /** The % typed on the budget line (0 to 100), if any. On several lines: their typed %, weighted by budget. */
   percentTyped: number | null;
   /** What invoiced divided by revised budget works out to, whether or not a % is typed. */
   percentFromInvoices: number | null;
@@ -115,10 +118,13 @@ export interface BudgetRow extends BudgetFigures {
   commitments: BudgetCommitment[];
   changeOrders: BudgetChange[];
   /**
-   * Only on the "(no cost code)" row: how much of its commitments is counted against the budget
-   * of cost codes that have nothing committed yet, instead of being added to projected cost again.
+   * Only on the "(no cost code)" row: how much of its commitments is counted against the open
+   * budget of subcontract, material and equipment cost codes that have nothing committed yet,
+   * instead of being added to projected cost again.
    */
   setAgainstOpenBudget: number;
+  /** Other rows whose cost code is the same code written another way ("7500 - Roofing" and "7500-01 Roofing"). */
+  similarTo: string[];
 }
 
 export interface BudgetTotals extends BudgetFigures {
@@ -143,6 +149,11 @@ export interface BudgetSummary {
   contract: { original: number; approved: number; pending: number; revised: number };
   /** Revised contract minus projected cost. */
   projectedMargin: number;
+  /**
+   * Commitments with no cost code. When there are any, projected cost and margin are an estimate:
+   * the page cannot tell which budget they belong to.
+   */
+  uncoded: { commitments: number; count: number; setAgainstOpenBudget: number };
 }
 
 /** The invoices logged on one budget line. Rows left completely blank are skipped. */
@@ -155,12 +166,12 @@ export function lineInvoices(line: ToolRecord): BudgetInvoice[] {
   return out;
 }
 
-/** The % complete typed on a budget line, or null when it was left blank. */
+/** The % complete typed on a budget line (kept within 0 to 100), or null when it was left blank. */
 export function typedPercent(line: ToolRecord): number | null {
   const v = line.percentComplete;
   if (v === '' || v == null) return null;
   const n = Number(v);
-  return isFinite(n) ? n : null;
+  return isFinite(n) ? Math.min(100, Math.max(0, n)) : null;
 }
 
 /** Whole-number percent for display. Just over 100 still reads as over, and almost done never reads as done. */
@@ -188,12 +199,13 @@ const blankFigures = (): BudgetFigures => ({
 });
 
 interface Working extends BudgetRow {
-  typed: { pct: number; weight: number }[];
+  /** Each budget line under the code: its budget, typed % (or null) and the invoices logged on it. */
+  lines: { budget: number; pct: number | null; invoiced: number }[];
 }
 
-/** Money earned on a row, for weighting: the typed % of its budget, or what has been invoiced. */
+/** Money earned on a row, for weighting: its % complete of its revised budget, or what has been invoiced when there is no %. */
 function earned(r: BudgetRow): number {
-  return r.percentBasis === 'typed' && r.percentTyped !== null ? (r.revised * r.percentTyped) / 100 : r.invoiced;
+  return r.percentComplete !== null ? (r.revised * r.percentComplete) / 100 : r.invoiced;
 }
 
 function totalsOf(rows: BudgetRow[]): BudgetTotals {
@@ -248,7 +260,8 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
         commitments: [],
         changeOrders: [],
         setAgainstOpenBudget: 0,
-        typed: [],
+        similarTo: [],
+        lines: [],
       };
       map.set(key, r);
     }
@@ -263,9 +276,9 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
     if (!r.companyId && typeof b.companyId === 'string' && b.companyId) r.companyId = b.companyId;
     const invoices = lineInvoices(b);
     r.invoices.push(...invoices);
-    r.invoicedOnLines += invoices.reduce((s, i) => s + i.amount, 0);
-    const pct = typedPercent(b);
-    if (pct !== null) r.typed.push({ pct, weight: Math.abs(num(b.originalBudget)) });
+    const onLine = invoices.reduce((s, i) => s + i.amount, 0);
+    r.invoicedOnLines += onLine;
+    r.lines.push({ budget: num(b.originalBudget), pct: typedPercent(b), invoiced: onLine });
   }
 
   const cos = recs('changeOrders');
@@ -311,7 +324,7 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
 
   const rows: BudgetRow[] = [...map.values()]
     .sort((a, b) => COST_CODE_GROUPS.indexOf(a.group) - COST_CODE_GROUPS.indexOf(b.group) || Number(b.hasCode) - Number(a.hasCode) || compareCostCodes(a.code, b.code))
-    .map(({ typed, ...r }) => {
+    .map(({ lines, ...r }) => {
       r.revised = r.original + r.approved;
       r.invoiced = r.invoicedOnLines + r.invoicedOnCommitments;
       r.remaining = r.revised - r.invoiced;
@@ -326,12 +339,24 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
       r.projected = r.invoiced > 0 ? Math.max(base, r.invoiced) : base;
       r.variance = r.revised - r.projected;
 
-      r.percentFromInvoices = r.revised > 0 ? (r.invoiced / r.revised) * 100 : null;
+      // A credit can take invoiced below zero; % complete never goes below 0%.
+      r.percentFromInvoices = r.revised > 0 ? Math.max(0, (r.invoiced / r.revised) * 100) : null;
+      const typed = lines.filter((l): l is { budget: number; pct: number; invoiced: number } => l.pct !== null);
       if (typed.length) {
-        const weight = typed.reduce((s, t) => s + t.weight, 0);
-        r.percentTyped = weight ? typed.reduce((s, t) => s + t.pct * t.weight, 0) / weight : typed.reduce((s, t) => s + t.pct, 0) / typed.length;
+        const weight = typed.reduce((s, l) => s + Math.abs(l.budget), 0);
+        r.percentTyped = weight ? typed.reduce((s, l) => s + l.pct * Math.abs(l.budget), 0) / weight : typed.reduce((s, l) => s + l.pct, 0) / typed.length;
+      }
+      if (typed.length && typed.length === lines.length) {
         r.percentComplete = r.percentTyped;
         r.percentBasis = 'typed';
+      } else if (typed.length && r.revised > 0) {
+        // The code is on several budget lines and only some have a typed %: each typed line counts
+        // its % of its own budget, and the rest of the budget counts what has been invoiced on the
+        // other lines and on the commitments.
+        const earnedTyped = typed.reduce((s, l) => s + (l.budget * l.pct) / 100, 0);
+        const invoicedElsewhere = lines.filter((l) => l.pct === null).reduce((s, l) => s + l.invoiced, 0) + r.invoicedOnCommitments;
+        r.percentComplete = Math.max(0, ((earnedTyped + invoicedElsewhere) / r.revised) * 100);
+        r.percentBasis = 'mixed';
       } else if (r.percentFromInvoices !== null && r.group !== 'Profit') {
         r.percentComplete = r.percentFromInvoices;
         r.percentBasis = 'invoiced';
@@ -344,19 +369,40 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
     });
 
   // Commitments with no cost code cannot be matched to a budget row. They are almost always for
-  // work that is in the budget, so they are counted against the budget still open on cost codes
-  // that have nothing committed yet; only what is left over adds to projected cost. Without this
-  // a job whose commitments were never coded would show its cost twice.
+  // work that is in the budget, so they are counted against the budget still open on subcontract,
+  // material and equipment cost codes that have nothing committed yet (never against the company's
+  // own labour or general conditions, which are not bought out); only what is left over adds to
+  // projected cost. Without this a job whose commitments were never coded would show its cost twice.
+  // The rest of the row (budget lines with no cost code, change-order lines with none) is projected
+  // like any other row with nothing bought: at its revised budget.
   const uncoded = rows.find((r) => !r.hasCode);
-  if (uncoded && uncoded.projected > 0) {
-    const open = rows
-      .filter((r) => r.hasCode && r.group !== 'Profit' && r.committed + r.pendingCommit === 0)
-      .reduce((s, r) => s + Math.max(0, r.projected - r.invoiced), 0);
-    const projected = Math.max(uncoded.invoiced, uncoded.projected - open, 0);
-    uncoded.setAgainstOpenBudget = uncoded.projected - projected;
-    uncoded.projected = projected;
-    uncoded.variance = uncoded.revised - projected;
+  const uncodedSummary = { commitments: 0, count: 0, setAgainstOpenBudget: 0 };
+  if (uncoded) {
+    const exposure = uncoded.committed + uncoded.pendingCommit;
+    const commitBase = exposure > 0 ? Math.max(exposure, uncoded.committed) : 0;
+    const commitProjected = uncoded.invoicedOnCommitments > 0 ? Math.max(commitBase, uncoded.invoicedOnCommitments) : commitBase;
+    const ownProjected = uncoded.invoicedOnLines > 0 ? Math.max(uncoded.revised, uncoded.invoicedOnLines) : uncoded.revised;
+    let absorbed = 0;
+    if (commitProjected > 0) {
+      const open =
+        rows
+          .filter((r) => r.hasCode && r.group !== 'Profit' && r.committed + r.pendingCommit === 0 && costCodeIsBoughtOut(r.code))
+          .reduce((s, r) => s + Math.max(0, r.projected - r.invoiced), 0) + Math.max(0, ownProjected - uncoded.invoicedOnLines);
+      absorbed = Math.min(open, Math.max(0, commitProjected - uncoded.invoicedOnCommitments));
+    }
+    uncoded.setAgainstOpenBudget = absorbed;
+    uncoded.projected = ownProjected + commitProjected - absorbed;
+    uncoded.variance = uncoded.revised - uncoded.projected;
+    uncodedSummary.commitments = commitProjected;
+    uncodedSummary.count = uncoded.commitments.filter((c) => c.committed || c.pending || c.billed).length;
+    uncodedSummary.setAgainstOpenBudget = absorbed;
   }
+
+  // The same code written two ways ("7500 - Roofing", "7500-01 Roofing") is two rows, because codes
+  // are joined exactly as typed. Point each one at the other so nobody wonders why.
+  const byLooseKey = new Map<string, BudgetRow[]>();
+  for (const r of rows) if (r.hasCode) byLooseKey.set(costCodeLooseKey(r.code), [...(byLooseKey.get(costCodeLooseKey(r.code)) ?? []), r]);
+  for (const same of byLooseKey.values()) if (same.length > 1) for (const r of same) r.similarTo = same.filter((x) => x !== r).map((x) => x.code);
 
   const groups: BudgetGroup[] = COST_CODE_GROUPS.map((group) => {
     const list = rows.filter((r) => r.group === group);
@@ -364,7 +410,7 @@ export function computeBudget(data: AppData, project: Project): BudgetSummary {
   }).filter((g) => g.rows.length > 0);
 
   const totals = totalsOf(rows);
-  return { rows, groups, totals, contract, projectedMargin: contract.revised - totals.projected };
+  return { rows, groups, totals, contract, projectedMargin: contract.revised - totals.projected, uncoded: uncodedSummary };
 }
 
 const cache = new WeakMap<AppData, Map<string, BudgetSummary>>();

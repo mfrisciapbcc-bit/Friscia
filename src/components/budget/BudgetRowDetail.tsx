@@ -35,15 +35,28 @@ function SubHead({ children, total }: { children: ReactNode; total?: number }) {
   );
 }
 
+/** What a cost code with no budget line is used by, for the banner on its row. */
+function usedBy(row: BudgetRow): string {
+  const parts: string[] = [];
+  if (row.changeOrders.length) parts.push(row.changeOrders.length === 1 ? 'a change order' : 'change orders');
+  if (row.commitments.length === 1) {
+    const status = row.commitments[0]!.status.toLowerCase();
+    parts.push(status ? `${/^[aeiou]/.test(status) ? 'an' : 'a'} ${status} commitment` : 'a commitment');
+  } else if (row.commitments.length) parts.push('commitments that are not counted yet');
+  return parts.length ? `${parts.join(' and ')} ${row.changeOrders.length + row.commitments.length === 1 ? 'uses' : 'use'}` : 'nothing yet uses';
+}
+
 function InvoiceLine({ invoice, onRemove }: { invoice: BudgetInvoice; onRemove: () => void }) {
   const [asking, setAsking] = useState(false);
   const label = invoice.invoiceNo ? `Invoice ${invoice.invoiceNo}` : 'Invoice';
   return (
     <li className="border-t border-line py-1.5 first:border-t-0" data-invoice data-amount={invoice.amount}>
       <div className="flex items-baseline gap-2.5">
-        <span className="w-[5.4rem] shrink-0 whitespace-nowrap text-ink-2">{fmtDate(invoice.date) || 'No date'}</span>
+        <span className="w-[5.4rem] shrink-0 whitespace-nowrap text-ink-2 max-sm:hidden">{fmtDate(invoice.date) || 'No date'}</span>
         <span className="min-w-0 flex-1">
           <span className="block font-medium">{label}</span>
+          {/* On a phone the date goes under the invoice number, leaving the number room on one line. */}
+          <span className="block text-[13px] text-ink-2 sm:hidden">{fmtDate(invoice.date) || 'No date'}</span>
           {invoice.note && <span className="block text-[13px] text-ink-2">{invoice.note}</span>}
         </span>
         <span className="shrink-0 font-medium tnum">
@@ -51,7 +64,7 @@ function InvoiceLine({ invoice, onRemove }: { invoice: BudgetInvoice; onRemove: 
         </span>
         <button
           type="button"
-          className="focus-ring -my-1 shrink-0 self-center rounded p-1.5 text-muted hover:bg-danger-soft hover:text-danger"
+          className="focus-ring -my-1 shrink-0 self-center rounded p-1.5 text-muted hover:bg-danger-soft hover:text-danger max-sm:-my-2.5 max-sm:p-3 pointer-coarse:-my-2.5 pointer-coarse:p-3"
           aria-label={`Remove ${label.toLowerCase()} for ${fmtMoney(invoice.amount, true)}`}
           aria-expanded={asking}
           onClick={() => setAsking((a) => !a)}
@@ -80,6 +93,7 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
   const pending = row.changeOrders.filter((c) => c.state === 'pending');
   const billed = row.commitments.filter((c) => c.billed);
   const typed = row.percentBasis === 'typed';
+  const mixed = row.percentBasis === 'mixed';
   const worked = row.percentFromInvoices;
   const itemLink = 'focus-ring rounded font-medium text-brand hover:underline';
 
@@ -91,7 +105,8 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
           {row.setAgainstOpenBudget > 0 && (
             <>
               {' '}
-              Until then, {fmtMoney(row.setAgainstOpenBudget)} of them is counted against the budget of cost codes that have nothing committed yet, so the same work is not added to projected cost twice.
+              Until then, {fmtMoney(row.setAgainstOpenBudget)} of the commitments is counted against the open budget of subcontract, material and equipment cost codes that have nothing committed yet, so the same work is not added to projected cost twice. That makes projected cost
+              and margin an estimate.
             </>
           )}
         </p>
@@ -105,7 +120,8 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
                 </>
               ) : (
                 <>
-                  <span className="font-semibold">No budget line.</span> Change orders use this cost code but the budget has no line for it. Create the line to give it a budget and to log invoices against it.
+                  <span className="font-semibold">No budget line.</span> {usedBy(row).replace(/^./, (c) => c.toUpperCase())} this cost code but the budget has no line for it.
+                  {row.commitments.length > 0 && row.changeOrders.length === 0 && ' A commitment is only counted once it is out for signature or signed.'} Create the line to give it a budget and to log invoices against it.
                 </>
               )}
             </p>
@@ -114,6 +130,13 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
             </Button>
           </div>
         )
+      )}
+
+      {row.similarTo.length > 0 && (
+        <p className="mb-3 rounded-md border border-line-strong bg-surface px-3.5 py-2.5 text-[14px] text-ink-2" data-similar-note>
+          <span className="font-semibold text-ink">Written differently from {row.similarTo.map((c) => `“${c}”`).join(' and ')}.</span> Cost codes are matched exactly as typed, so these are separate rows. To
+          put them together, change the cost code on this row’s items to the same spelling.
+        </p>
       )}
 
       <div className="grid gap-3 lg:grid-cols-3">
@@ -172,6 +195,10 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
                   </>
                 )}
               </>
+            ) : mixed ? (
+              <>
+                Typed on some of this cost code’s budget lines ({roundPercent(row.percentTyped ?? 0)}% of their budget). The rest of the budget counts what has been invoiced on the other lines and on commitments.
+              </>
             ) : row.percentBasis === 'invoiced' ? (
               <>
                 Worked out from invoices: {fmtMoney(row.invoiced)} invoiced of a {fmtMoney(row.revised)} revised budget.
@@ -186,9 +213,9 @@ export function BudgetRowDetail({ row, projectId, actions }: { row: BudgetRow; p
           {row.lineId && (
             <div className="mt-3 flex flex-wrap gap-2">
               <Button size="sm" icon={<Percent size={14} />} onClick={() => actions.setPercent(row)}>
-                {typed ? 'Change %' : 'Set % complete'}
+                {typed || mixed ? 'Change %' : 'Set % complete'}
               </Button>
-              {typed && (
+              {(typed || mixed) && (
                 <Button size="sm" variant="ghost" onClick={() => actions.clearPercent(row)}>
                   Clear typed %
                 </Button>

@@ -125,3 +125,21 @@
   position: sticky;
   left: 0;
 }
+
+/* The copy of the heading row that stays under the app bar while a long table is scrolled (see BudgetTable). */
+.budget-float {
+  position: fixed;
+  z-index: 30;
+  overflow: hidden;
+  box-shadow: 0 2px 4px -2px color-mix(in oklab, var(--color-ink) 25%, transparent);
+}
+.budget-float .budget-table {
+  table-layout: fixed;
+}
+.budget-float th {
+  box-sizing: border-box;
+}
+.budget-float th.pin {
+  position: relative;
+  left: auto;
+}
