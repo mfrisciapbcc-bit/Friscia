@@ -10,7 +10,8 @@ import { textValue } from '../components/values';
 import { fmtDate, fmtMoney, parseISODate, toISODate } from '../lib/format';
 import type { StoreApi } from '../lib/store';
 import { companyById, contactById, projectRecords } from '../lib/store';
-import { COST_CODES, getTool, recordIdent, recordTitle, type Ctx, type FieldDef, type ToolDef } from '../lib/tools';
+import { costCodeLooseKey, normalizeCostCode, parseCostCode, pbccCodeForText, standardCostCode } from '../lib/costCodes';
+import { COST_CODES, getTool, recordIdent, recordTitle, tableRows, type Ctx, type FieldDef, type ToolDef } from '../lib/tools';
 import type { Project, ToolRecord } from '../lib/types';
 import { STAGE_TONE } from '../pages/ProjectHome';
 import { ToolError, brief, findCompany, findContact, findProject, findRecord, findTool, itemLink, projectLabel, projectLink, type Json, type World } from './data';
@@ -90,6 +91,35 @@ function toNumber(f: FieldDef, raw: unknown): number {
   return n;
 }
 
+/**
+ * The cost code to store for what the model wrote, so a line lands on the same Budget page row as
+ * the codes already on the job: a code already used on the project as written; a PBCC code tidied
+ * the way the cost code box tidies it ("7500" -> "7500-01 Roofing"); a trade name the PBCC list
+ * knows ("Drywall") as its code. Where the project already uses that PBCC code under another
+ * spelling, its spelling is used. Anything else is kept as written, as the form would keep it.
+ */
+function costCodeFor(w: World, q: string, projectId: string): string {
+  const onJob = [
+    ...projectRecords(w.data, 'budget', projectId).map((r) => r.costCode),
+    ...projectRecords(w.data, 'commitments', projectId).map((r) => r.costCode),
+    ...projectRecords(w.data, 'changeOrders', projectId).flatMap((r) => tableRows(r, 'lineItems').map((row) => row.costCode)),
+  ]
+    .filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+    .map((c) => c.trim());
+  if (onJob.includes(q)) return q;
+  const parsed = parseCostCode(q);
+  const named = parsed ? undefined : pbccCodeForText(q);
+  const starts = COST_CODES.filter((c) => c.toLowerCase().startsWith(q.toLowerCase()));
+  const tidy = parsed ? normalizeCostCode(q) : named ? standardCostCode(named) : starts.length === 1 ? starts[0] : q;
+  // The same code and distribution code (so the same section of the budget), however the description is written.
+  const head = (c: string) => {
+    const p = parseCostCode(normalizeCostCode(c));
+    return p ? `${p.code}-${p.dist}` : '';
+  };
+  const same = onJob.find((c) => costCodeLooseKey(c) === costCodeLooseKey(tidy)) ?? (head(tidy) ? onJob.find((c) => head(c) === head(tidy)) : undefined);
+  return same ?? tidy;
+}
+
 /** Turn one proposed value into exactly what the form would store, or explain what is wrong with it. */
 function normalize(w: World, f: FieldDef, raw: unknown, projectId: string, selfId?: string): unknown {
   if (raw === null || raw === undefined || raw === '') return emptyValue(f);
@@ -133,11 +163,8 @@ function normalize(w: World, f: FieldDef, raw: unknown, projectId: string, selfI
       if (hit.id === selfId) throw new ToolError(`${f.label} cannot point at the item itself.`);
       return hit.id;
     }
-    case 'costCode': {
-      const q = String(raw).trim();
-      const known = COST_CODES.filter((c) => c.toLowerCase().startsWith(q.toLowerCase()));
-      return known.length === 1 ? known[0] : q;
-    }
+    case 'costCode':
+      return costCodeFor(w, String(raw).trim(), projectId);
     case 'table': {
       if (!Array.isArray(raw)) throw new ToolError(`${f.label} is a list of rows. Send an array with one object per row.`);
       const cols = f.columns ?? [];

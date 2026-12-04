@@ -57,7 +57,7 @@ function NoSheet({ project, record }: { project: Project; record: ToolRecord }) 
       e.preventDefault();
       depth = 0;
       setOver(false);
-      if (!document.querySelector('[role="dialog"]')) take(e.dataTransfer?.files);
+      if (!document.querySelector('[aria-modal="true"]')) take(e.dataTransfer?.files);
     };
     window.addEventListener('dragenter', onEnter);
     window.addEventListener('dragleave', onLeave);

@@ -174,8 +174,8 @@ export default function DrawingsUpload({ project }: { project: Project }) {
       depth = 0;
       setDragging(false);
       const files = Array.from(e.dataTransfer?.files ?? []);
-      // Another dialog is up (not ours): leave it be.
-      if (!files.length || (!openRef.current && document.querySelector('[role="dialog"]'))) return;
+      // Another dialog is up (not ours): leave it be. A panel beside the page (the assistant) is not in the way.
+      if (!files.length || (!openRef.current && document.querySelector('[aria-modal="true"]'))) return;
       setIncoming(files);
       setOpen(true);
     };

@@ -967,6 +967,36 @@ const leading = (code) => Number((/^\s*(\d+)/.exec(code) || [])[1] ?? NaN);
     await toast('Invoice removed from 4200-01 Masonry');
     return ok || `row shows ${row.invoiced} invoiced and ${row.percent}%`;
   });
+  await check('Changing only the status on the edit form keeps the date already on the item, and stamps today only when it is empty', async () => {
+    // The edit form saves only the fields changed on it; a new status stamps its date unless one is sent.
+    await page.goto(`${base}/#/p/${P3}/changeOrders/new`);
+    await page.locator('#f-title').fill('Budget test status date');
+    await page.locator('#f-status').selectOption('Pending Pricing');
+    await page.locator('#f-dateSubmitted').fill('2026-09-15');
+    await page.locator('#f-markupPct').fill('0');
+    await page.getByRole('button', { name: /^Create / }).first().click();
+    await page.waitForURL(/\/changeOrders\/(?!new)[^/]+$/);
+    const href = page.url();
+    const editStatus = async (status) => {
+      await page.goto(`${href}/edit`);
+      await page.locator('#f-status').selectOption(status);
+      await page.getByRole('button', { name: 'Save changes' }).first().click();
+      await page.waitForURL((u) => !String(u).endsWith('/edit'));
+      await settle();
+      await page.reload();
+      await page.goto(`${href}/edit`);
+      await page.locator('#f-status').waitFor();
+      return { submitted: await page.locator('#f-dateSubmitted').inputValue(), approved: await page.locator('#f-dateApproved').inputValue() };
+    };
+    const submitted = await editStatus('Submitted');
+    if (submitted.submitted !== '2026-09-15') return `Submitted date became ${submitted.submitted}`;
+    const d = new Date();
+    const todayIso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const approved = await editStatus('Approved');
+    await page.getByRole('link', { name: 'Cancel' }).first().click();
+    await page.waitForURL((u) => !String(u).endsWith('/edit'));
+    return (approved.submitted === '2026-09-15' && approved.approved === todayIso) || `after approving: submitted ${approved.submitted}, approved ${approved.approved}`;
+  });
 
   /* ---------- 8. phone ---------- */
 

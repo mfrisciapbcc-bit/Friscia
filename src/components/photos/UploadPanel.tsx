@@ -1,5 +1,6 @@
 import { AlertTriangle, LoaderCircle, RotateCw, X } from 'lucide-react';
 import { plural } from '../../lib/format';
+import { TEAM_MODE } from '../../lib/backend';
 import { Button, ProgressBar, cx } from '../ui';
 import { clearUploads, isActive, retryUploads, type UploadItem } from './uploads';
 
@@ -10,7 +11,7 @@ import { clearUploads, isActive, retryUploads, type UploadItem } from './uploads
  */
 export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem[]; projectId: string; elsewhere: number }) {
   const total = items.length;
-  // A photo counts as added once it is on screen; `saving` ones are only waiting on the team database.
+  // A photo counts as added once it is on screen; `saving` ones are only waiting on the team database (or this browser's storage).
   const done = items.filter((i) => i.status === 'done' || i.status === 'saving').length;
   const finishing = items.some((i) => i.status === 'saving');
   const failed = items.filter((i) => i.status === 'failed');
@@ -28,7 +29,7 @@ export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem
   };
 
   const credit = items.reduce((s, i) => s + (i.status === 'done' || i.status === 'failed' ? 1 : i.status === 'saving' ? 0.92 : i.status === 'uploading' ? 0.65 : i.status === 'preparing' ? 0.3 : 0), 0);
-  const now = going[0] ? (going.length > 1 ? `${going[0].name} and ${going.length - 1} more` : going[0].name) : busy && finishing && !waiting ? 'Saving to the team database' : '';
+  const now = going[0] ? (going.length > 1 ? `${going[0].name} and ${going.length - 1} more` : going[0].name) : busy && finishing && !waiting ? (TEAM_MODE ? 'Saving to the team database' : 'Saving in this browser') : '';
 
   return (
     <section aria-label="Photos being added" className={cx('mb-4 rounded-lg border bg-surface px-4 py-3.5', failed.length && !busy ? 'border-danger/50' : 'border-line')}>

@@ -3,7 +3,7 @@ import type { AppData, AttachmentRef, Comment, Company, Contact, ID, Project, Se
 import { buildSeedData } from './seed';
 import { getTool, nounLower, type Ctx } from './tools';
 import { todayISO, uid } from './format';
-import { deleteFile } from './attachments';
+import { deleteFile, deleteFiles } from './attachments';
 import * as remote from './backend';
 import { TEAM_MODE } from './backend';
 
@@ -99,12 +99,58 @@ const StoreContext = createContext<StoreApi | null>(null);
 const createOutcomes = new WeakMap<ToolRecord, Promise<void>>();
 
 /**
+ * Single-user mode: records someone is waiting to hear about, by id, until a save to this browser
+ * that includes them succeeds or fails. Everything is kept in one entry in the browser's storage,
+ * so when that is full a new record is not saved, and the record is taken off the screen again.
+ */
+const localOutcomes = new Map<ID, { resolve: () => void; reject: (e: Error) => void }>();
+
+/**
  * For a record just made with createRecord: resolves once the server has stored it, or rejects if the
- * server refused it (the record then drops off the screen with the reload that follows). Resolves at
- * once in single-user mode.
+ * server refused it (the record then drops off the screen with the reload that follows). In
+ * single-user mode, the same for this browser's storage: it rejects when the storage is full, and
+ * the record is taken out again.
  */
 export function whenCreated(record: ToolRecord): Promise<void> {
-  return createOutcomes.get(record) ?? Promise.resolve();
+  if (TEAM_MODE) return createOutcomes.get(record) ?? Promise.resolve();
+  return new Promise<void>((resolve, reject) => localOutcomes.set(record.id, { resolve, reject }));
+}
+
+/** A record deleted before it was saved has nothing left to wait for. */
+function forgetLocal(ids: Iterable<ID>) {
+  for (const id of ids) {
+    localOutcomes.get(id)?.resolve();
+    localOutcomes.delete(id);
+  }
+}
+
+/** Settles what is waiting on a save to this browser of `saved`. Returns the ids of the records that were not saved. */
+function settleLocal(saved: AppData, ok: boolean): Set<ID> {
+  const lost = new Set<ID>();
+  if (!localOutcomes.size) return lost;
+  for (const list of Object.values(saved.records)) {
+    for (const r of list) {
+      const waiting = localOutcomes.get(r.id);
+      if (!waiting) continue;
+      localOutcomes.delete(r.id);
+      if (ok) waiting.resolve();
+      else {
+        lost.add(r.id);
+        waiting.reject(new Error("This browser's storage is full."));
+      }
+    }
+  }
+  return lost;
+}
+
+/** Every stored file an item holds: its attachments, a photo's picture and preview, a drawing's PDF. */
+function fileIds(r: ToolRecord): string[] {
+  const ids = (r.attachments ?? []).map((a) => a.id);
+  for (const key of ['image', 'thumb', 'sheetFile']) {
+    const ref = r[key] as AttachmentRef | undefined;
+    if (ref && typeof ref.id === 'string') ids.push(ref.id);
+  }
+  return ids;
 }
 
 export function nextNumber(records: ToolRecord[], projectId: ID, prefix: string, pad: number): string {
@@ -298,8 +344,15 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         setStorageOk(true);
+        settleLocal(data, true);
       } catch {
         setStorageOk(false);
+        // New records someone is waiting on (photos being added) are taken out again, so the screen
+        // shows what is really kept and the rest of the work can still be saved without them.
+        const lost = settleLocal(data, false);
+        if (lost.size) {
+          setData((d) => ({ ...d, records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => !lost.has(r.id))])) }));
+        }
       }
     }, 250);
     return () => window.clearTimeout(saveTimer.current);
@@ -316,6 +369,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       window.clearTimeout(saveTimer.current);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(waiting));
+        settleLocal(waiting, true);
       } catch {
         // Storage is full; the next ordinary save reports it.
       }
@@ -470,15 +524,26 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
       },
       deleteProject: (id) => {
         const touched = data.contacts.filter((c) => c.projectIds.includes(id)).map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) }));
+        // The project's stored files (attachments, photos and their previews, drawing PDFs) go with it,
+        // except any another project's item still points at.
+        const all = Object.values(data.records).flat();
+        const files = (list: ToolRecord[]) => new Set(list.flatMap(fileIds));
+        const elsewhere = files(all.filter((r) => r.projectId !== id));
+        const gone = [...files(all.filter((r) => r.projectId === id))].filter((f) => !elsewhere.has(f));
         mutate((d) => ({
           ...d,
           projects: d.projects.filter((p) => p.id !== id),
           contacts: d.contacts.map((c) => ({ ...c, projectIds: c.projectIds.filter((x) => x !== id) })),
           records: Object.fromEntries(Object.entries(d.records).map(([k, list]) => [k, list.filter((r) => r.projectId !== id)])),
         }));
+        if (!TEAM_MODE) {
+          forgetLocal(all.filter((r) => r.projectId === id).map((r) => r.id));
+          void deleteFiles(gone);
+        }
         push(async () => {
           await remote.deleteRows('projects', [id]); // records go with it
           await remote.upsertRows('contacts', touched);
+          void deleteFiles(gone);
         });
       },
       saveCompany: (c) => {
@@ -550,6 +615,7 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
         const sheet = (gone?.sheetFile as AttachmentRef | undefined)?.id;
         if (sheet && !(data.records[toolKey] ?? []).some((r) => r.id !== id && (r.sheetFile as AttachmentRef | undefined)?.id === sheet)) void deleteFile(sheet);
         mutate((d) => ({ ...d, records: { ...d.records, [toolKey]: (d.records[toolKey] ?? []).filter((r) => r.id !== id) } }));
+        if (!TEAM_MODE) forgetLocal([id]);
         push(() => remote.deleteRows('records', [id]));
       },
       addComment: (toolKey, id, text, kind = 'comment') => {

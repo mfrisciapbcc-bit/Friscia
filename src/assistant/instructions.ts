@@ -124,7 +124,7 @@ function typeWords(f: FieldDef): string {
     case 'checkbox':
       return 'true or false';
     case 'costCode':
-      return 'cost code, such as "09-2900 Gypsum Board"';
+      return 'company cost code, written like "9250-01 Drywall / Taping" (number, distribution code, name); a code already on the project\'s budget is best. A trade name or bare number is matched to the company list';
     case 'recordRef':
       return `the id of one of the same project's ${f.refTool ?? 'items'}`;
     case 'table':

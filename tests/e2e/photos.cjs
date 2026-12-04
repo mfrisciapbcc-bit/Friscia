@@ -85,6 +85,8 @@ function levers() {
   const setItem = Storage.prototype.setItem;
   Storage.prototype.setItem = function (k, v) {
     if (window.__refuseDb && k === 'fake-supabase-db' && String(v).includes('"tool":"photos"')) throw new DOMException('Test: the database refused this change', 'QuotaExceededError');
+    // Single-user build: this browser's storage is too full to keep the project data with these photos in it.
+    if (window.__fullLocal && k === 'groundwork:data:v1' && String(v).includes(window.__fullLocal)) throw new DOMException('Test: storage is full', 'QuotaExceededError');
     return setItem.apply(this, arguments);
   };
   const put = IDBObjectStore.prototype.put;
@@ -739,6 +741,43 @@ async function section(name, fn) {
   });
 
   /* ------------------------------------------------------------------ */
+  await section('Single-user: storage full', async () => {
+    if (team) {
+      note('Team build: the full-storage checks run only against the single-user build.');
+      return;
+    }
+    await page.goto(PHOTOS);
+    await goTab(page, 'pre-construction');
+    const before = await tabCount(page, 'all');
+    const files0 = await storedFiles(page);
+    await page.evaluate(() => {
+      window.__fullLocal = 'FULL_';
+    });
+    const f1 = await jpeg(page, 'FULL_1.jpg', { taken: '2022:06:01 08:00:00', hue: 20 });
+    const f2 = await jpeg(page, 'FULL_2.jpg', { taken: '2022:06:01 08:10:00', hue: 90 });
+    await choose(page, [f1, f2], { wait: false });
+    const reported = await page.waitForFunction(() => /2 photos could not be added/.test(document.querySelector('[aria-label="Photos being added"]')?.textContent || ''), null, { timeout: 30000 }).then(() => true, () => false);
+    await page.waitForTimeout(800);
+    const text = (await page.locator(PANEL).textContent().catch(() => '')) || '';
+    check('Single-user: photos the full storage cannot keep are shown as failed, each with "Try again"', reported && /storage is full/.test(text) && (await page.getByRole('button', { name: 'Try FULL_1.jpg again' }).count()) === 1, text);
+    check('Single-user: they do not stay on screen as if saved', (await tabCount(page, 'all')) === before, `${await tabCount(page, 'all')} vs ${before}`);
+    check('Single-user: the rest of the project data is saved again without them', !(await page.evaluate(() => localStorage.getItem('groundwork:data:v1').includes('FULL_'))) && (await page.getByText("Changes can't be saved in this browser").count()) === 0);
+    check('Single-user: their pictures are kept for the retry', (await storedFiles(page)) - files0 === 4, `${(await storedFiles(page)) - files0} files`);
+    await page.getByRole('button', { name: 'Leave out FULL_2.jpg' }).click();
+    await page.waitForTimeout(500);
+    check('Single-user: leaving one out deletes its stored pictures', (await storedFiles(page)) - files0 === 2, `${(await storedFiles(page)) - files0} files`);
+    await page.evaluate(() => {
+      window.__fullLocal = '';
+    });
+    await page.getByRole('button', { name: 'Try FULL_1.jpg again' }).click();
+    await idle(page, 20000);
+    await page.waitForTimeout(600);
+    await page.reload();
+    await page.waitForSelector('h1:has-text("Photos")');
+    check('Single-user: with room again, "Try again" keeps the other one, after reloading too', (await tabCount(page, 'all')) === before + 1 && (await storedFiles(page)) - files0 === 2, `count ${await tabCount(page, 'all')} vs ${before + 1}, files ${(await storedFiles(page)) - files0}`);
+  });
+
+  /* ------------------------------------------------------------------ */
   let total = 0;
   await section('Search and select', async () => {
     await page.goto(PHOTOS);
@@ -1303,6 +1342,35 @@ async function section(name, fn) {
     await page.waitForSelector('h1:has-text("Photos")', { timeout: 15000 });
     page.off('dialog', onDialog);
     check('With nothing uploading, reloading asks nothing and the photos are still there', !asked && (await tabCount(page, 'all')) === total, `count ${await tabCount(page, 'all')} vs ${total}`);
+  });
+
+  /* ------------------------------------------------------------------ */
+  await section('Deleting a project', async () => {
+    const other = 'p_firehouse';
+    await page.goto(`${base}#/p/${other}/photos`);
+    await page.waitForSelector('h1:has-text("Photos")');
+    const files0 = await storedFiles(page);
+    const pics = [];
+    for (let i = 0; i < 3; i++) pics.push(await jpeg(page, `GONE_${i}.jpg`, { taken: `2024:02:0${i + 1} 09:00:00`, hue: i * 90 }));
+    await choose(page, pics, { caption: 'Deleted with the project' });
+    await page.waitForTimeout(600);
+    const added = (await storedFiles(page)) - files0;
+    await page.goto(`${base}#/p/${other}/settings`);
+    await page.getByRole('button', { name: 'Delete project' }).click();
+    await page.getByRole('button', { name: 'Yes, delete' }).click();
+    await page.waitForFunction(() => !location.hash.includes('/p/'), null, { timeout: 10000 });
+    const left = await (async () => {
+      for (let t = 0; t < 40; t++) {
+        const n = await storedFiles(page);
+        if (n <= files0) return n;
+        await page.waitForTimeout(250);
+      }
+      return storedFiles(page);
+    })();
+    check('Deleting a project deletes its stored photo pictures too', added === 6 && left <= files0, `added ${added}, ${left - files0} left behind`);
+    await page.goto(PHOTOS);
+    await page.waitForSelector('h1:has-text("Photos")');
+    check('The other projects keep their photos', (await tabCount(page, 'all')) === total, `${await tabCount(page, 'all')} vs ${total}`);
   });
 
   /* ------------------------------------------------------------------ */

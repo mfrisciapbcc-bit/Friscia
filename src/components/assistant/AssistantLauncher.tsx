@@ -194,7 +194,7 @@ export default function AssistantLauncher() {
             setLoaded(true);
             setOpen(true);
           }}
-          className="no-print focus-ring fixed right-[max(16px,env(safe-area-inset-right))] bottom-[max(16px,env(safe-area-inset-bottom))] z-30 inline-flex h-12 min-w-12 items-center justify-center gap-2 rounded-full border border-transparent bg-brand-fill px-3.5 text-white shadow-lg transition-colors hover:bg-brand-fill-hover sm:h-11 sm:px-4"
+          className="no-print focus-ring fixed right-[max(16px,env(safe-area-inset-right))] bottom-[max(16px,env(safe-area-inset-bottom))] z-[35] inline-flex h-12 min-w-12 items-center justify-center gap-2 rounded-full border border-transparent bg-brand-fill px-3.5 text-white shadow-lg transition-colors hover:bg-brand-fill-hover sm:h-11 sm:px-4"
         >
           <Sparkles size={20} aria-hidden />
           <span className="hidden text-[14px] font-semibold sm:inline">Assistant</span>

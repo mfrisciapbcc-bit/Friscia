@@ -67,6 +67,10 @@ export function RecordFormPage({ mode }: { mode: 'new' | 'edit' }) {
       // Save only what was changed here, so a change someone else made while this form was open
       // (an invoice added on the Budget page, say) is not overwritten with this form's older copy.
       const changed = Object.fromEntries(Object.entries(clean).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(initial[k])));
+      // A new status stamps its date (Submitted, Closed...) unless the patch carries one. Keep the date
+      // this form shows, even if it was not touched, rather than let today's date replace it.
+      const dateKey = tool.statusField && tool.statusField in changed ? tool.statusDates?.[String(changed[tool.statusField])] : undefined;
+      if (dateKey && !(dateKey in changed) && !isEmpty(clean[dateKey])) changed[dateKey] = clean[dateKey];
       updateRecord(tool.key, record.id, changed);
       navigate(`/p/${project.id}/${tool.key}/${record.id}`, { replace: true });
     }

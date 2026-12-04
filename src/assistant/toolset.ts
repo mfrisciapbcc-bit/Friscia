@@ -41,6 +41,7 @@ const schemas = {
       tool: toolKey,
       id: z.string().describe('The item id from a look-up (for example "r_ab12cd").'),
       comments: z.number().int().min(0).max(50).optional().describe('How many of the latest comments to include. Default 20.'),
+      table_offset: z.number().int().min(0).optional().describe('For an item with a long list (invoices, line items): the row to start each list at, to read rows past the first 100. Default 0.'),
     })
     .strict(),
   get_budget: z.object({ project: projectRef, limit, offset }).strict(),
@@ -98,7 +99,7 @@ const descriptions: Record<ToolName, string> = {
   get_item:
     'Everything about one item: every filled-in field with its label, calculated values, line items, the latest comments and history, and the names of attached files (you cannot open the files themselves). Call it before you describe an item in detail or propose a change to it, so you work from what it holds now.',
   get_budget:
-    'The project budget exactly as the Budget page calculates it: one row per cost code plus totals and the contract summary. Amounts are dollars. Use it for budget, cost, commitment, variance and margin questions.',
+    'The project budget exactly as the Budget page calculates it: one row per cost code (50 at a time; use offset to read on), each section with its codes and subtotals, plus totals and the contract summary. Amounts are dollars. A row lists its latest 10 invoices, commitments and change orders and gives the full count; get_item on the budget line has every invoice. Use it for budget, cost, commitment, variance and margin questions.',
   get_schedule:
     'Schedule activities for one project: the look-ahead (what is under way or starting soon), what is late, or everything, with start, finish and percent complete, plus overall percent complete and the count of late activities.',
   find_people:

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil, Trash2, X } from 'lucide-react';
 import type { AppData, Comment } from '../../lib/types';
+import { TEAM_MODE } from '../../lib/backend';
 import { contactById } from '../../lib/store';
 import { fmtDateTime } from '../../lib/format';
 import { colorHex, hasNote, kindLabel, type Markup } from '../../lib/markup';
@@ -198,7 +199,8 @@ export const MarkupPanel = memo(function MarkupPanel({
           ]}
         />
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      {/* The assistant button floats over the bottom corner: the end of the list can scroll clear of it. */}
+      <div className={cx('min-h-0 flex-1 overflow-y-auto overscroll-contain', TEAM_MODE && 'pb-16')}>
         {tab === 'markups' ? (
           <div className="flex flex-col gap-4 p-3">
             <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-line px-3 py-2 text-[14px] font-semibold">

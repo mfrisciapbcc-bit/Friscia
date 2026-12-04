@@ -406,14 +406,25 @@ export function searchItems(w: World, input: SearchInput): Json {
   return out;
 }
 
+/** How many rows of a list (invoices, line items...) get_item shows at a time. */
+export const TABLE_PAGE = 100;
+
 /** One value as the app would show it, plus the id behind it where there is one. */
-function fieldEntry(tool: ToolDef, f: FieldDef, r: ToolRecord, ctx: Ctx): Json {
+function fieldEntry(tool: ToolDef, f: FieldDef, r: ToolRecord, ctx: Ctx, tableOffset = 0): Json {
   const entry: Json = { key: f.key, label: f.label };
   const v = r[f.key];
   if (f.type === 'table') {
     const rows = Array.isArray(v) ? (v as Record<string, unknown>[]) : [];
     entry.row_count = rows.length;
-    entry.rows = rows.slice(0, 50).map((row) => {
+    // Rows are shown a page at a time. Sending the field replaces every row, so say plainly when some are not shown.
+    const start = Math.min(Math.max(tableOffset, 0), rows.length);
+    const shown = rows.slice(start, start + TABLE_PAGE);
+    if (start > 0 || shown.length < rows.length) {
+      entry.rows_shown = shown.length ? `${start + 1} to ${start + shown.length}` : 'none';
+      if (start + shown.length < rows.length) entry.next_table_offset = start + shown.length;
+      entry.note = `Only some of the ${rows.length} rows are shown. Read the rest with get_item and table_offset before sending this field: sending it replaces every row, so rows left out are deleted.`;
+    }
+    entry.rows = shown.map((row) => {
       const o: Json = {};
       for (const c of f.columns ?? []) if (has(row[c.key])) o[c.key] = row[c.key];
       if (f.rowTotal) o.row_total = round(f.rowTotal(row));
@@ -431,7 +442,7 @@ function fieldEntry(tool: ToolDef, f: FieldDef, r: ToolRecord, ctx: Ctx): Json {
   return entry;
 }
 
-export function getItem(w: World, input: { tool: string; id: string; comments?: number }): Json {
+export function getItem(w: World, input: { tool: string; id: string; comments?: number; table_offset?: number }): Json {
   const tool = findTool(input.tool);
   const r = findRecord(w.data, tool, input.id);
   const project = w.data.projects.find((p) => p.id === r.projectId);
@@ -443,7 +454,7 @@ export function getItem(w: World, input: { tool: string; id: string; comments?: 
   const fields: Json[] = [];
   const empty: string[] = [];
   for (const f of tool.fields) {
-    if (has(r[f.key]) || f.type === 'checkbox') fields.push(fieldEntry(tool, f, r, ctx));
+    if (has(r[f.key]) || f.type === 'checkbox') fields.push(fieldEntry(tool, f, r, ctx, input.table_offset));
     else empty.push(f.key);
   }
   out.fields = fields;
@@ -471,18 +482,31 @@ function tidy(v: unknown): unknown {
   return v;
 }
 
+/** How many of a row's invoices, commitments and change orders get_budget lists; get_item on the budget line has every invoice. */
+const BUDGET_ROW_ITEMS = 10;
+
 export function getBudget(w: World, input: { project: string; limit?: number; offset?: number }): Json {
   const p = findProject(w.data, input.project);
-  const summary = tidy(computeBudget(w.data, p)) as Json;
+  const { rows, groups, ...rest } = tidy(computeBudget(w.data, p)) as Json & { rows: Json[]; groups: Json[] };
   const out: Json = { project: projectLabel(p), link: `/p/${p.id}/budget` };
-  for (const [key, value] of Object.entries(summary)) {
-    if (Array.isArray(value)) {
-      const paged = page(value, input.limit, input.offset, 50);
-      out[key] = paged.items;
-      out[`${key}_total`] = paged.total;
-      if (paged.more) out[`${key}_more`] = true;
-    } else out[key] = value;
-  }
+  // limit and offset page the cost-code rows, and each row appears once: a section lists its codes and
+  // subtotals, not its rows again. Long lists on a row keep the latest few and say how many there are.
+  const paged = page(rows, input.limit, input.offset, 50);
+  out.rows = paged.items.map((r) => {
+    const o: Json = { ...r };
+    for (const key of ['invoices', 'commitments', 'changeOrders']) {
+      const list = Array.isArray(r[key]) ? (r[key] as unknown[]) : [];
+      if (list.length <= BUDGET_ROW_ITEMS) continue;
+      o[key] = list.slice(-BUDGET_ROW_ITEMS);
+      o[`${key}_total`] = list.length;
+    }
+    return o;
+  });
+  out.rows_total = paged.total;
+  out.rows_offset = paged.offset;
+  if (paged.more) out.rows_more = true;
+  out.groups = groups.map((g) => ({ group: g.group, codes: (g.rows as Json[]).map((r) => r.code), totals: g.totals }));
+  Object.assign(out, rest);
   return out;
 }
 

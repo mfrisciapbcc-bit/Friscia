@@ -24,7 +24,7 @@ export interface BatchOptions {
   date: string | null;
 }
 
-/** `saving`: the picture is stored and the photo is on screen, and its entry is still on its way to the team database. */
+/** `saving`: the picture is stored and the photo is on screen, and its entry is still on its way to the team database (or this browser's storage). */
 export type UploadStatus = 'waiting' | 'preparing' | 'uploading' | 'saving' | 'done' | 'failed';
 
 export interface UploadItem {
@@ -80,7 +80,7 @@ const MAX_UNSHRUNK_BYTES = 30 * 1024 * 1024;
 
 /** What the upload line needs from the store. */
 export interface PhotoSink {
-  /** Make the photo's entry. `saved` settles when the team database has it, and rejects if it was refused. */
+  /** Make the photo's entry. `saved` settles when the team database (or, in single-user mode, this browser's storage) has it, and rejects if it was refused. */
   create: (projectId: string, values: Record<string, unknown>) => { record: ToolRecord; saved: Promise<void> };
   /** True when a photo entry using this stored picture is on the project (it was saved after all). */
   has: (imageId: string) => boolean;
@@ -204,7 +204,10 @@ async function run(job: Job) {
         // Refused. The files stay with the job, so "Try again" only makes the entry again. It is shown
         // as failed once the screen has caught up with the database, so a retry knows what is really there.
         await (sink?.reload() ?? Promise.resolve()).catch(() => undefined);
-        if (job.item.status === 'saving') update(job, { status: 'failed', retryable: true, photoId: undefined, error: 'The picture was uploaded but could not be saved to the project. Check your connection and try again.' });
+        const error = TEAM_MODE
+          ? 'The picture was uploaded but could not be saved to the project. Check your connection and try again.'
+          : "This browser's storage is full, so the photo could not be kept. Delete photos or drawings you no longer need, then try again.";
+        if (job.item.status === 'saving') update(job, { status: 'failed', retryable: true, photoId: undefined, error });
       },
     );
   } catch (e) {

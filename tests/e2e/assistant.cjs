@@ -634,6 +634,59 @@ async function scenario(name, fn) {
     await shot(page, 'desktop-light-activity');
   });
 
+  // ── 6b. The budget: each row once, a limit that bounds it, the company cost codes, long invoice lists ──
+  await scenario('budget', async () => {
+    await newChat(page);
+    mock.requests.length = 0;
+    mock.queue.push({
+      blocks: [
+        use('toolu_g1', 'get_budget', { project: 'p_library' }),
+        use('toolu_g2', 'get_budget', { project: 'p_library', limit: 2 }),
+        use('toolu_g2b', 'get_budget', { project: 'p_library', limit: 2, offset: 2 }),
+        use('toolu_g3', 'create_item', { project: 'p_library', tool: 'budget', fields: { costCode: 'Drywall', originalBudget: 1000 } }),
+      ],
+      stop_reason: 'tool_use',
+    });
+    mock.queue.push(text('Left as it is.'));
+    await ask(page, 'How is the budget, and add 1000 for drywall');
+    await cards(page).first().waitFor();
+    const card = cards(page).first();
+    const cardText = (await card.textContent()).replace(/\s+/g, ' ');
+    check('a trade name becomes the company cost code already on the budget', cardText.includes('9250-01 Drywall / Taping'), cardText);
+    await card.getByRole('button', { name: /^Don.t do it$/ }).click();
+    await settled(page, 2);
+    const res = results(mock.requests[1]);
+    const all = JSON.parse(res[0].content);
+    const two = JSON.parse(res[1].content);
+    const next = JSON.parse(res[2].content);
+    const codesInGroups = all.groups.flatMap((g) => g.codes);
+    check('get_budget sends each cost-code row once: sections list their codes, not the rows again', all.rows.length === all.rows_total && all.groups.every((g) => !g.rows && g.totals) && codesInGroups.length === all.rows_total && new Set(all.rows.map((r) => r.code)).size === all.rows.length, res[0].content.slice(0, 300));
+    check('get_budget limit and offset bound what is sent', two.rows.length === 2 && two.rows_more === true && two.rows[0].code === all.rows[0].code && next.rows[0].code === all.rows[2].code && res[1].content.length < res[0].content.length / 3, `${res[1].content.length} vs ${res[0].content.length}`);
+
+    // A budget line with more invoices than one look-up shows
+    mock.requests.length = 0;
+    const lineId = all.rows.find((r) => r.code === '9250-01 Drywall / Taping').lineIds[0];
+    const many = Array.from({ length: 120 }, (_, i) => ({ date: '2026-11-01', invoiceNo: `E2E-${i + 1}`, amount: 10 }));
+    mock.queue.push({ blocks: [use('toolu_g4', 'update_item', { tool: 'budget', id: lineId, fields: { invoices: many } })], stop_reason: 'tool_use' });
+    mock.queue.push({
+      blocks: [use('toolu_g5', 'get_item', { tool: 'budget', id: lineId }), use('toolu_g6', 'get_item', { tool: 'budget', id: lineId, table_offset: 100 }), use('toolu_g7', 'get_budget', { project: 'p_library' })],
+      stop_reason: 'tool_use',
+    });
+    mock.queue.push(text('There are 120 invoices.'));
+    await ask(page, 'Log these 120 invoices on drywall');
+    await cards(page).nth(1).waitFor();
+    await cards(page).nth(1).getByRole('button', { name: 'Approve', exact: true }).click();
+    await settled(page, 3);
+    const res2 = results(mock.requests[2]);
+    const invoices = (r) => JSON.parse(r.content).fields.find((f) => f.key === 'invoices');
+    const first = invoices(res2[0]);
+    const rest = invoices(res2[1]);
+    check('get_item says when a list is longer than it shows, and where the rest starts', first.row_count === 120 && first.rows.length === 100 && first.next_table_offset === 100 && /replaces every row/.test(first.note), JSON.stringify({ ...first, rows: first.rows.length }));
+    check('get_item with table_offset reads the rest of the list', rest.rows.length === 20 && rest.rows[0].invoiceNo === 'E2E-101' && rest.rows[19].invoiceNo === 'E2E-120' && rest.next_table_offset === undefined, JSON.stringify({ ...rest, rows: rest.rows.length }));
+    const row = JSON.parse(res2[2].content).rows.find((r) => r.code === '9250-01 Drywall / Taping');
+    check('a budget row in get_budget lists its latest invoices and says how many there are', row.invoices.length === 10 && row.invoices_total === 120 && row.invoices[9].invoiceNo === 'E2E-120', JSON.stringify({ n: row.invoices.length, total: row.invoices_total }));
+  });
+
   // ── 7. Typing while a card waits counts as declining it ──
   await scenario('typed instead', async () => {
     await newChat(page);

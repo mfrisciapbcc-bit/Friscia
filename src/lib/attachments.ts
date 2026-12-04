@@ -93,6 +93,27 @@ export async function deleteFile(id: string): Promise<void> {
   }
 }
 
+/** Deletes many stored files at once (a deleted project's photos and drawings). */
+export async function deleteFiles(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  ids.forEach(forgetFileUrl);
+  try {
+    if (supabase) {
+      for (let i = 0; i < ids.length; i += 100) await supabase.storage.from(BUCKET).remove(ids.slice(i, i + 100));
+      return;
+    }
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      for (const id of ids) tx.objectStore(STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * A link the browser can show (an <img src>, a download link) for a stored file.
  * Each file is fetched once and kept while the page is open, so galleries and

@@ -46,24 +46,26 @@ function useMedia(query: string): boolean {
 }
 
 /**
- * Where the page's content area starts. The viewer fills everything below the app header and
- * beside the navigation, whatever else is showing above it.
+ * Where the page's content area is. The viewer fills everything below the app header, beside the
+ * navigation and short of anything the page makes room for on the right (the assistant panel),
+ * whatever else is showing above it.
  */
-function measureMain(): { top: number; left: number } {
+function measureMain(): { top: number; left: number; right: number } {
   const main = document.querySelector('main');
   const header = document.querySelector('header');
   const r = main?.getBoundingClientRect();
   const headerBottom = header?.getBoundingClientRect().bottom ?? 0;
-  return { top: Math.round(Math.max(r?.top ?? 0, headerBottom, 0)), left: Math.round(Math.max(r?.left ?? 0, 0)) };
+  const width = document.documentElement.clientWidth;
+  return { top: Math.round(Math.max(r?.top ?? 0, headerBottom, 0)), left: Math.round(Math.max(r?.left ?? 0, 0)), right: Math.round(Math.max(width - (r?.right ?? width), 0)) };
 }
 
-function useMainRect(): { top: number; left: number } {
+function useMainRect(): { top: number; left: number; right: number } {
   const [rect, setRect] = useState(measureMain);
   useLayoutEffect(() => {
     const update = () =>
       setRect((prev) => {
         const next = measureMain();
-        return next.top === prev.top && next.left === prev.left ? prev : next;
+        return next.top === prev.top && next.left === prev.left && next.right === prev.right ? prev : next;
       });
     update();
     const main = document.querySelector('main');
@@ -430,8 +432,10 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
     const onKeyDown = (e: KeyboardEvent) => {
       const view = viewRef.current;
       if (!view || e.defaultPrevented) return;
-      // A dialog or an open menu has the keyboard.
-      if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+      // A modal dialog or an open menu has the keyboard, and so does a panel beside the sheet
+      // (the assistant) while the key is pressed in it.
+      if (document.querySelector('[aria-modal="true"], [role="menu"]')) return;
+      if (e.target instanceof Element && e.target.closest('[role="dialog"]')) return;
       const s = live.current;
       const a = actions.current;
       const mod = e.metaKey || e.ctrlKey;
@@ -604,7 +608,7 @@ export default function SheetViewer({ project, record, file, pageNumber }: { pro
   );
 
   return (
-    <div className="fixed right-0 bottom-0 z-30 flex flex-col bg-surface" style={{ top: rect.top, left: rect.left }} data-sheet-viewer>
+    <div className="fixed bottom-0 z-30 flex flex-col bg-surface" style={{ top: rect.top, left: rect.left, right: rect.right }} data-sheet-viewer>
       <header className="no-print flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b border-line px-1.5 py-1.5 sm:px-2.5">
         <Link to={`/p/${project.id}/drawings`} className={navButton} aria-label="Back to the drawing log" title="Back to the drawing log">
           <ArrowLeft size={19} />

@@ -1383,6 +1383,56 @@ async function teamFlow(browser) {
   await B.locator('#sheet-panel').getByRole('tab', { name: /Comments/ }).click();
   check('Team: comments on the drawing reach the teammate live', await until(() => B.locator('#sheet-panel').getByText('Structural to confirm the opening size.').isVisible(), 5000));
   await shot(A, 'team-desktop-viewer.png');
+  await B.close();
+
+  /* the assistant beside the sheet */
+  await ctx.route('**/functions/v1/assistant/**', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
+      body: JSON.stringify({ ok: true, member: true, admin: true, hasKey: true, keyWorks: null, database: true, models: ['test-model'], limit: 300, usedToday: 0 }),
+    }),
+  );
+  const launcher = A.getByRole('button', { name: /^Open the assistant/ });
+  const box = await launcher.boundingBox();
+  const onTop = await A.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('button')?.getAttribute('aria-label') || '', { x: box.x + box.width / 2, y: box.y + box.height / 2 });
+  check('Team: the Assistant button shows over the sheet viewer', /^Open the assistant/.test(onTop), onTop);
+  await launcher.click();
+  const assistant = A.getByRole('dialog', { name: 'Assistant' });
+  await assistant.waitFor();
+  await sleep(400);
+  const side = await assistant.boundingBox();
+  const viewerBox = await A.locator('[data-sheet-viewer]').boundingBox();
+  const panelBox = await A.locator('#sheet-panel').boundingBox();
+  check(
+    'Team: with the assistant open, the viewer and its markup panel make room for it',
+    viewerBox.x + viewerBox.width <= side.x + 1 && panelBox.x + panelBox.width <= side.x + 1 && (await A.getByRole('button', { name: 'Print' }).boundingBox()).x + 10 < side.x,
+    { viewer: viewerBox, panel: panelBox, assistant: side },
+  );
+  await A.locator('.gw-stage').focus();
+  const z0 = (await geom(A)).zoom;
+  await A.keyboard.press('+');
+  const zoomed = await until(async () => (await geom(A)).zoom > z0, 3000);
+  await A.keyboard.press('r');
+  const rect = await until(() => A.getByRole('toolbar', { name: 'Markup tools' }).getByRole('button', { name: 'Rectangle', exact: true }).getAttribute('aria-pressed').then((v) => v === 'true'), 2000);
+  const ask = assistant.getByRole('textbox', { name: 'Message to the assistant' });
+  await ask.click();
+  await ask.pressSequentially('p+');
+  await sleep(200);
+  const pen = await A.getByRole('toolbar', { name: 'Markup tools' }).getByRole('button', { name: 'Pen', exact: true }).getAttribute('aria-pressed');
+  check('Team: with the assistant open, the sheet keyboard shortcuts still work, and typing in the assistant does not use them', zoomed && rect && pen !== 'true' && (await ask.inputValue()) === 'p+', { zoomed, rect, pen });
+  await A.keyboard.press('Escape');
+  await go(A, '#/p/p_library/drawings');
+  if (!(await assistant.isVisible())) await launcher.click();
+  await assistant.waitFor();
+  await dropFiles(A, 'main', [fixture(F.single, 'A-102 Second Floor Plan.pdf')]);
+  const upload = A.getByRole('dialog', { name: /Upload drawings/ });
+  check('Team: files dropped on the drawing log with the assistant open still open the upload', await until(() => upload.isVisible(), 5000));
+  if (await upload.isVisible()) {
+    await A.keyboard.press('Escape');
+    const discard = upload.getByRole('button', { name: /Close without saving|Discard|Yes/ });
+    if (await until(() => discard.isVisible(), 1500)) await discard.click();
+  }
   await ctx.close();
 }
 
