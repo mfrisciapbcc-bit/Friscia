@@ -384,6 +384,262 @@ begin
 end $$;
 
 
+-- 6b. Assistant ---------------------------------------------------------------
+-- The AI assistant answers through a small server function in this Supabase
+-- project (the "assistant" Edge Function; DEPLOY.md, "Turn on the assistant").
+-- This section holds its settings and keeps count of how much each person
+-- uses it. The AI key itself is never stored in the database.
+
+-- The assistant's "day" starts at midnight Chicago time. This is the only
+-- place that says so: the daily limit and the usage figures all go through it.
+create or replace function public.ai_day(p_at timestamptz default now()) returns date
+language sql stable set search_path = public as $$
+  select (p_at at time zone 'America/Chicago')::date;
+$$;
+
+-- The AI models the assistant may run on. Anything else is filed under "other".
+-- KEEP IN STEP with src/lib/aiModels.ts and ALLOWED_MODELS in
+-- supabase/functions/assistant/index.ts (tests/relay/relay-test.mjs fails if they differ).
+create or replace function public.ai_model(p_model text) returns text
+language sql immutable set search_path = public as $$
+  select case when p_model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5') then p_model else 'other' end;
+$$;
+
+-- Settings: a single row. Everyone on the team can read it; only admins can
+-- change it (from the Team page). "model" is empty until an admin picks one,
+-- which means "use the app's default".
+create table if not exists public.ai_settings (
+  id           text primary key default 'main' check (id = 'main'),
+  model        text check (model is null or model ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
+  daily_limit  int  not null default 300 check (daily_limit between 0 and 10000),
+  updated_at   timestamptz not null default now(),
+  updated_by   text default (auth.jwt() ->> 'email')
+);
+insert into public.ai_settings (id) values ('main') on conflict (id) do nothing;
+
+drop trigger if exists touch_ai_settings on public.ai_settings;
+create trigger touch_ai_settings before update on public.ai_settings
+  for each row execute function public.touch_row();
+
+alter table public.ai_settings enable row level security;
+drop policy if exists "Team members can read the assistant settings" on public.ai_settings;
+create policy "Team members can read the assistant settings" on public.ai_settings
+  for select to authenticated using ((select public.is_member()));
+drop policy if exists "Admins can add the assistant settings" on public.ai_settings;
+create policy "Admins can add the assistant settings" on public.ai_settings
+  for insert to authenticated with check ((select public.is_admin()));
+drop policy if exists "Admins can change the assistant settings" on public.ai_settings;
+create policy "Admins can change the assistant settings" on public.ai_settings
+  for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+revoke all on public.ai_settings from public, anon, authenticated;
+grant select, insert, update on public.ai_settings to authenticated;
+
+-- Usage: one row per day, person and AI model. "requests" is what the daily
+-- limit counts; the token columns are what the cost estimate on the Team page
+-- is worked out from. Admins can read every row and a team member only their
+-- own. Nobody can write to this table directly: the two functions below are
+-- the only way in, and they only ever touch the caller's own rows.
+create table if not exists public.ai_usage (
+  day                 date   not null,
+  email               text   not null check (email = lower(email)),
+  model               text   not null,
+  requests            int    not null default 0 check (requests >= 0),
+  finished            int    not null default 0 check (finished >= 0 and finished <= requests),
+  input_tokens        bigint not null default 0 check (input_tokens >= 0),
+  output_tokens       bigint not null default 0 check (output_tokens >= 0),
+  cache_read_tokens   bigint not null default 0 check (cache_read_tokens >= 0),
+  cache_write_tokens  bigint not null default 0 check (cache_write_tokens >= 0),
+  updated_at          timestamptz not null default now(),
+  primary key (day, email, model)
+);
+
+alter table public.ai_usage enable row level security;
+drop policy if exists "Admins see all assistant usage, members their own" on public.ai_usage;
+create policy "Admins see all assistant usage, members their own" on public.ai_usage
+  for select to authenticated using (
+    (select public.is_admin())
+    or ((select public.is_member()) and email = lower(coalesce((select auth.jwt()) ->> 'email', '')))
+  );
+revoke all on public.ai_usage from public, anon, authenticated;
+grant select on public.ai_usage to authenticated;
+
+-- One ticket for every request that is under way. ai_begin hands a ticket to
+-- the assistant's server function, which hands it back to ai_finish when the
+-- answer is done, so the tokens are added to the right row exactly once.
+-- Nobody can read or write this table directly, so a ticket cannot be
+-- borrowed or guessed: only whoever called ai_begin ever sees it. Tickets
+-- older than a day (a request that never finished) are cleared out by ai_begin.
+create table if not exists public.ai_tickets (
+  ticket      uuid primary key default gen_random_uuid(),
+  day         date not null,
+  email       text not null,
+  model       text not null,
+  created_at  timestamptz not null default now()
+);
+create index if not exists ai_tickets_email on public.ai_tickets (email, created_at);
+alter table public.ai_tickets enable row level security;
+revoke all on public.ai_tickets from public, anon, authenticated;
+
+-- Called by the assistant's server function before every request to the AI,
+-- with the caller's own sign-in. In one step it works out who is asking,
+-- checks they are on the team and under today's limit, and counts the request.
+-- One person's requests are counted one at a time, so a burst of requests
+-- sent at the same moment cannot slip past the limit. An allowed request also
+-- gets a ticket, which only the caller sees, for reporting what it used.
+create or replace function public.ai_begin(p_model text default null) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  v_email  text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_model  text := public.ai_model(p_model);
+  v_role   text;
+  v_limit  int;
+  v_used   int;
+  v_day    date;
+  v_ticket uuid;
+begin
+  if v_email <> '' then
+    select m.role into v_role from public.members m where m.email = v_email;
+  end if;
+  if v_role is null then
+    return jsonb_build_object('allowed', false, 'reason', 'not_member', 'limit', 0, 'used', 0, 'admin', false);
+  end if;
+  perform pg_advisory_xact_lock(hashtext('ai_usage'), hashtext(v_email));
+  v_day := public.ai_day();
+  select coalesce((select s.daily_limit from public.ai_settings s where s.id = 'main'), 300) into v_limit;
+  select coalesce(sum(u.requests), 0) into v_used
+    from public.ai_usage u where u.day = v_day and u.email = v_email;
+  if v_used >= v_limit then
+    return jsonb_build_object('allowed', false, 'reason', 'limit', 'limit', v_limit, 'used', v_used, 'admin', v_role = 'admin');
+  end if;
+  insert into public.ai_usage (day, email, model, requests)
+  values (v_day, v_email, v_model, 1)
+  on conflict (day, email, model) do update set requests = public.ai_usage.requests + 1, updated_at = now();
+  delete from public.ai_tickets t where t.email = v_email and t.created_at < now() - interval '1 day';
+  insert into public.ai_tickets (day, email, model) values (v_day, v_email, v_model) returning ticket into v_ticket;
+  return jsonb_build_object('allowed', true, 'reason', 'ok', 'limit', v_limit, 'used', v_used + 1, 'admin', v_role = 'admin', 'ticket', v_ticket);
+end;
+$$;
+
+-- Called when a request has finished, with the ticket ai_begin gave it, to add
+-- what it used to the caller's row. Team members could call this themselves,
+-- so it is built to be harmless:
+--   * it needs the ticket, and each ticket works once, for its own person, day
+--     and model. A member never sees the tickets of the requests that really
+--     went to the AI, so they cannot report over them, and they cannot reach
+--     anyone else's row or invent a model;
+--   * it never adds a request. "p_answered => false" (the AI service could not
+--     be reached at all) takes back the request its ticket counted, so trying
+--     again costs nothing; a member can only ever take back a request they
+--     counted themselves with ai_begin and never used;
+--   * negative numbers count as zero, and each request is capped at what one
+--     request can really use: at most three passes of the AI (a summary of a
+--     long conversation, an answer that is declined part-way, and the answer
+--     from the model that takes over), each reading at most 1,000,000 tokens
+--     and writing at most 32,000 (the assistant's own cap on an answer).
+-- An older version took the model and no ticket; it is removed first.
+drop function if exists public.ai_finish(text, bigint, bigint, bigint, bigint);
+create or replace function public.ai_finish(
+  p_ticket uuid,
+  p_input_tokens bigint default 0,
+  p_output_tokens bigint default 0,
+  p_cache_read_tokens bigint default 0,
+  p_cache_write_tokens bigint default 0,
+  p_answered boolean default true
+) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  c_read_cap  constant bigint := 3 * 1000000;
+  c_write_cap constant bigint := 3 * 32000;
+  v_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_day   date;
+  v_model text;
+  v_in    bigint := greatest(0, least(coalesce(p_input_tokens, 0), c_read_cap));
+  v_read  bigint;
+  v_write bigint;
+  v_out   bigint := greatest(0, least(coalesce(p_output_tokens, 0), c_write_cap));
+begin
+  if v_email = '' or p_ticket is null or not exists (select 1 from public.members m where m.email = v_email) then
+    return;
+  end if;
+  delete from public.ai_tickets t where t.ticket = p_ticket and t.email = v_email
+    returning t.day, t.model into v_day, v_model;
+  if v_day is null then
+    return;
+  end if;
+  if p_answered is false then
+    update public.ai_usage u
+       set requests = u.requests - 1, updated_at = now()
+     where u.day = v_day and u.email = v_email and u.model = v_model and u.requests > u.finished;
+    return;
+  end if;
+  -- Everything read (fresh, from the cache, or into the cache) shares one cap.
+  v_read  := greatest(0, least(coalesce(p_cache_read_tokens, 0), c_read_cap - v_in));
+  v_write := greatest(0, least(coalesce(p_cache_write_tokens, 0), c_read_cap - v_in - v_read));
+  update public.ai_usage u
+     set finished = least(u.finished + 1, u.requests),
+         input_tokens = u.input_tokens + v_in,
+         output_tokens = u.output_tokens + v_out,
+         cache_read_tokens = u.cache_read_tokens + v_read,
+         cache_write_tokens = u.cache_write_tokens + v_write,
+         updated_at = now()
+   where u.day = v_day and u.email = v_email and u.model = v_model;
+end;
+$$;
+
+-- Where the caller stands today, without counting anything. Used by the
+-- "Check connection" button on the Team page.
+create or replace function public.ai_status() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_role  text;
+begin
+  if v_email <> '' then
+    select m.role into v_role from public.members m where m.email = v_email;
+  end if;
+  if v_role is null then
+    return jsonb_build_object('member', false, 'admin', false, 'limit', 0, 'used', 0);
+  end if;
+  return jsonb_build_object(
+    'member', true,
+    'admin', v_role = 'admin',
+    'limit', coalesce((select s.daily_limit from public.ai_settings s where s.id = 'main'), 300),
+    'used', (select coalesce(sum(u.requests), 0) from public.ai_usage u where u.day = public.ai_day() and u.email = v_email)
+  );
+end;
+$$;
+
+-- Totals per person and AI model for the last so-many days, for the usage
+-- table on the Team page. It reads the usage table as the caller, so an admin
+-- gets everyone and anyone else gets only their own.
+create or replace function public.ai_usage_summary(p_days int default 30) returns jsonb
+language sql stable security invoker set search_path = public as $$
+  select coalesce(jsonb_agg(t order by t.email, t.model), '[]'::jsonb)
+    from (
+      select u.email, u.model,
+             sum(u.requests)::bigint as requests,
+             coalesce(sum(u.requests) filter (where u.day = public.ai_day()), 0)::bigint as requests_today,
+             sum(u.input_tokens)::bigint as input_tokens,
+             sum(u.output_tokens)::bigint as output_tokens,
+             sum(u.cache_read_tokens)::bigint as cache_read_tokens,
+             sum(u.cache_write_tokens)::bigint as cache_write_tokens
+        from public.ai_usage u
+       where u.day > public.ai_day() - greatest(1, least(coalesce(p_days, 30), 366))
+       group by u.email, u.model
+    ) t;
+$$;
+
+revoke execute on function public.ai_day(timestamptz), public.ai_model(text), public.ai_begin(text),
+  public.ai_finish(uuid, bigint, bigint, bigint, bigint, boolean),
+  public.ai_status(), public.ai_usage_summary(int) from public, anon;
+grant execute on function public.ai_day(timestamptz), public.ai_model(text), public.ai_begin(text),
+  public.ai_finish(uuid, bigint, bigint, bigint, bigint, boolean),
+  public.ai_status(), public.ai_usage_summary(int) to authenticated;
+
+-- Tell the API layer about the new functions straight away.
+notify pgrst, 'reload schema';
+
+
 -- 7. First admin --------------------------------------------------------------
 -- >>> FIRST TIME ONLY: change you@yourcompany.com on the "v_email" line below
 -- >>> to the email you will sign in with, then run the file.

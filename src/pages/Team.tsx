@@ -19,6 +19,7 @@ import { useStore } from '../lib/store';
 import { daysBetween, fmtDate, todayISO } from '../lib/format';
 import { Badge, Button, ConfirmButton, EmptyState, PageHeader, Panel } from '../components/ui';
 import { Spinner } from '../components/Auth';
+import { AssistantPanel } from '../components/team/AssistantPanel';
 
 /** Admin-only: the one link anyone can use to join the team with any email. */
 function InviteLinkPanel({ invite, unavailable, onChange }: { invite: Invite | null | undefined; unavailable: boolean; onChange: (code: string | null) => Promise<void> }) {
@@ -334,6 +335,8 @@ export function Team() {
         <p className="text-[13px] text-muted">
           Members can use every tool on every project. Admins can also invite and remove people. Someone has to create their account before you can make them an admin.
         </p>
+
+        <AssistantPanel nameOf={directoryName} />
       </div>
     </div>
   );
