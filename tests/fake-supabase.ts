@@ -23,6 +23,8 @@ interface Db {
   ai_settings?: { model: string | null; daily_limit: number };
   /** The assistant's usage counts: mirrors public.ai_usage and its functions. */
   ai_usage?: AiUsage[];
+  /** Requests under way: mirrors public.ai_tickets (ai_begin hands one out, ai_finish uses it up). */
+  ai_tickets?: { ticket: string; day: string; email: string; model: string }[];
   /** A test sets this to stand in for a database where the assistant section of schema.sql has not been run. */
   ai_missing?: boolean;
 }
@@ -97,6 +99,8 @@ const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => 
 // Mirrors the assistant section of schema.sql: the day starts at midnight Chicago time (public.ai_day).
 const aiDay = (at = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 const AI_MODEL_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+// Mirrors public.ai_model(): the models the assistant may run on; anything else is "other".
+const aiModelOf = (v: unknown) => (['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].includes(String(v)) ? String(v) : 'other');
 const aiSettings = (db: Db) => db.ai_settings ?? { model: null, daily_limit: 300 };
 const aiUsedToday = (db: Db, email: string) => (db.ai_usage ?? []).filter((u) => u.day === aiDay() && u.email === email).reduce((n, u) => n + u.requests, 0);
 const clamp = (v: unknown, max: number) => Math.max(0, Math.min(Math.floor(Number(v) || 0), max));
@@ -293,30 +297,39 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown; st
       const limit = aiSettings(db).daily_limit;
       const used = aiUsedToday(db, me);
       if (used >= limit) return delay(ok({ allowed: false, reason: 'limit', limit, used, admin: isAdmin() }));
-      const model = AI_MODEL_NAME.test(String(p.p_model ?? '')) ? String(p.p_model) : 'other';
+      const model = aiModelOf(p.p_model);
       const usage = (db.ai_usage ??= []);
       let row = usage.find((u) => u.day === aiDay() && u.email === me && u.model === model);
       if (!row) usage.push((row = { day: aiDay(), email: me, model, requests: 0, finished: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }));
       row.requests += 1;
+      const ticket = crypto.randomUUID();
+      (db.ai_tickets ??= []).push({ ticket, day: aiDay(), email: me, model });
       save(db);
-      return delay(ok({ allowed: true, reason: 'ok', limit, used: used + 1, admin: isAdmin() }));
+      return delay(ok({ allowed: true, reason: 'ok', limit, used: used + 1, admin: isAdmin(), ticket }));
     }
     case 'ai_finish': {
       if (db.ai_missing) break;
       const me = sessionEmail()?.toLowerCase() ?? '';
       if (!isMember()) return delay(ok(null));
-      const model = AI_MODEL_NAME.test(String(p.p_model ?? '')) ? String(p.p_model) : 'other';
-      const yesterday = aiDay(new Date(Date.now() - 86_400_000));
-      // Today's row, or yesterday's for a request that began just before midnight; at most once per counted request.
-      const row = [aiDay(), yesterday].map((day) => (db.ai_usage ?? []).find((u) => u.day === day && u.email === me && u.model === model && u.finished < u.requests)).find(Boolean);
-      if (row) {
-        row.finished += 1;
-        row.input_tokens += clamp(p.p_input_tokens, 2_000_000);
-        row.output_tokens += clamp(p.p_output_tokens, 200_000);
-        row.cache_read_tokens += clamp(p.p_cache_read_tokens, 2_000_000);
-        row.cache_write_tokens += clamp(p.p_cache_write_tokens, 2_000_000);
-        save(db);
+      // A ticket works once, for the person it was given to; it says which row the numbers go to.
+      const at = (db.ai_tickets ?? []).findIndex((t) => t.ticket === p.p_ticket && t.email === me);
+      if (at < 0) return delay(ok(null));
+      const [held] = db.ai_tickets!.splice(at, 1);
+      const row = (db.ai_usage ?? []).find((u) => u.day === held.day && u.email === me && u.model === held.model);
+      if (row && p.p_answered === false) {
+        if (row.requests > row.finished) row.requests -= 1;
+      } else if (row) {
+        // Capped at what one request can use: 3,000,000 read in all, 96,000 written.
+        const input = clamp(p.p_input_tokens, 3_000_000);
+        const read = clamp(p.p_cache_read_tokens, 3_000_000 - input);
+        const write = clamp(p.p_cache_write_tokens, 3_000_000 - input - read);
+        row.finished = Math.min(row.finished + 1, row.requests);
+        row.input_tokens += input;
+        row.output_tokens += clamp(p.p_output_tokens, 96_000);
+        row.cache_read_tokens += read;
+        row.cache_write_tokens += write;
       }
+      save(db);
       return delay(ok(null));
     }
     case 'ai_usage_summary': {

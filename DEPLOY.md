@@ -127,7 +127,7 @@ Do this signed in to Groundwork as an **admin**. A short version of the same ste
 
 5. **Save the AI key as a secret.**
    - In **Edge Functions**, open **Secrets** (in the menu beside the list of functions).
-   - Add a new secret. For the name, type exactly `ANTHROPIC_API_KEY`. For the value, paste the key from step 2.
+   - Add a new secret. For the name, type exactly `ANTHROPIC_API_KEY`. For the value, paste the key from step 2, exactly as Anthropic showed it: no spaces, quotation marks or line breaks around it or inside it. (If you kept the key in an email or a document, copy it from the Anthropic console again instead; those can slip in curly quotes or hidden characters.)
    - Click **Save**. Supabase hides the value from then on; that is normal.
 
 6. **Check it.**
@@ -149,10 +149,10 @@ On the same panel you can then choose which AI model the assistant uses and how 
 
 **How to turn it off.**
 
-- **For a while**: on the Team page, set the daily limit to **0** and save. The assistant tells people it is paused. Set it back to turn it on again.
+- **For a while**: on the Team page, set the daily limit to **0** and save. The assistant tells people it is paused, and the Team page shows it as paused. Set the limit back to turn it on again.
 - **For good**: in Supabase, open **Edge Functions** → **Secrets** and delete `ANTHROPIC_API_KEY`, or delete the **assistant** function itself. Either one stops it at once; the rest of Groundwork carries on as before. You can also delete the key in the Anthropic console, which makes it useless everywhere.
 
-**If the Team page ever says the assistant function needs updating**, repeat step 3: copy the code, open the **assistant** function in Supabase, replace the old code with the new, and deploy it again. Steps 4 and 5 stay as they are.
+**If the Team page ever says the assistant function needs updating**, repeat steps 1 and 3: run the latest `schema.sql` again, then copy the code, open the **assistant** function in Supabase, replace the old code with the new, and deploy it again. Steps 4 and 5 stay as they are.
 
 ---
 

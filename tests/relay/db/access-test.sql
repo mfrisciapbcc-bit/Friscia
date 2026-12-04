@@ -21,6 +21,14 @@ exception
   when insufficient_privilege then return true;
   when check_violation then return true;
 end $$;
+-- True when the statement names a function that does not exist.
+create function t.missing(stmt text) returns boolean language plpgsql as $$
+begin
+  execute stmt;
+  return false;
+exception
+  when undefined_function then return true;
+end $$;
 -- How many rows a statement changes when run as the current role.
 create function t.changed(stmt text) returns bigint language plpgsql as $$
 declare n bigint;
@@ -40,6 +48,7 @@ grant execute on all functions in schema t to anon, authenticated;
 insert into auth.users (email) values ('owner@example.test'), ('pat@example.test'), ('sam@example.test'), ('stranger@example.test') on conflict do nothing;
 insert into public.members (email, role, added_by) values ('pat@example.test', 'member', 'test'), ('sam@example.test', 'member', 'test') on conflict do nothing;
 delete from public.ai_usage;
+delete from public.ai_tickets;
 update public.ai_settings set model = null, daily_limit = 300 where id = 'main';
 
 select '== set-up';
@@ -60,7 +69,9 @@ select t.ok('anon cannot change settings', t.refused('update public.ai_settings 
 select t.ok('anon cannot read usage', t.refused('select * from public.ai_usage'));
 select t.ok('anon cannot write usage', t.refused($$insert into public.ai_usage (day, email, model, requests) values (current_date, 'x@example.test', 'm', 1)$$));
 select t.ok('anon cannot call ai_begin', t.refused($$select public.ai_begin('claude-opus-5-5')$$));
-select t.ok('anon cannot call ai_finish', t.refused($$select public.ai_finish('claude-opus-5-5', 1, 1, 1, 1)$$));
+select t.ok('anon cannot call ai_finish', t.refused($$select public.ai_finish(gen_random_uuid(), 1, 1, 1, 1)$$));
+select t.ok('anon cannot call ai_model', t.refused($$select public.ai_model('x')$$));
+select t.ok('anon cannot read tickets', t.refused('select * from public.ai_tickets'));
 select t.ok('anon cannot call ai_status', t.refused('select public.ai_status()'));
 select t.ok('anon cannot call ai_usage_summary', t.refused('select public.ai_usage_summary(30)'));
 select t.ok('anon cannot call ai_day', t.refused('select public.ai_day()'));
@@ -72,7 +83,7 @@ select t.ok('stranger sees no settings', (select count(*) = 0 from public.ai_set
 select t.ok('stranger cannot change settings', t.changed('update public.ai_settings set daily_limit = 1') = 0);
 select t.ok('stranger cannot add settings', t.refused($$insert into public.ai_settings (id, daily_limit) values ('main', 1) on conflict (id) do update set daily_limit = 1$$));
 select t.ok('stranger: ai_begin says not on the team', public.ai_begin('claude-opus-5-5') = '{"allowed": false, "reason": "not_member", "limit": 0, "used": 0, "admin": false}'::jsonb);
-select public.ai_finish('claude-opus-5-5', 10, 10, 10, 10);
+select public.ai_finish(gen_random_uuid(), 10, 10, 10, 10);
 select t.ok('stranger: ai_status says not on the team', public.ai_status() = '{"member": false, "admin": false, "limit": 0, "used": 0}'::jsonb);
 select t.ok('stranger sees no usage', (select count(*) = 0 from public.ai_usage));
 select t.ok('stranger gets an empty summary', public.ai_usage_summary(30) = '[]'::jsonb);
@@ -91,40 +102,101 @@ select t.ok('member can read settings', (select count(*) = 1 and max(daily_limit
 select t.ok('member cannot change settings', t.changed('update public.ai_settings set daily_limit = 99999, model = ''x''') = 0);
 select t.ok('member cannot add or replace settings', t.refused($$insert into public.ai_settings (id, daily_limit) values ('main', 9) on conflict (id) do update set daily_limit = 9$$));
 select t.ok('member cannot delete settings', t.refused('delete from public.ai_settings'));
-select t.ok('member: first request is allowed and counted', public.ai_begin('claude-opus-5-5') = '{"allowed": true, "reason": "ok", "limit": 300, "used": 1, "admin": false}'::jsonb);
+select public.ai_begin('claude-opus-5-5') as begun \gset
+select t.ok('member: first request is allowed and counted', (:'begun'::jsonb - 'ticket') = '{"allowed": true, "reason": "ok", "limit": 300, "used": 1, "admin": false}'::jsonb);
+select t.ok('member: it comes with a ticket for reporting what it used', (:'begun'::jsonb ->> 'ticket') ~ '^[0-9a-f-]{36}$');
+select (:'begun'::jsonb ->> 'ticket') as pat_ticket \gset
+select t.ok('member cannot read the tickets table', t.refused('select * from public.ai_tickets'));
+select t.ok('member cannot write the tickets table', t.refused($$insert into public.ai_tickets (day, email, model) values (current_date, 'pat@example.test', 'claude-opus-5-5')$$));
 select t.ok('member: ai_status shows it without counting', public.ai_status() = '{"member": true, "admin": false, "limit": 300, "used": 1}'::jsonb and public.ai_status() = '{"member": true, "admin": false, "limit": 300, "used": 1}'::jsonb);
 select t.ok('member sees their own usage row', (select count(*) = 1 and max(requests) = 1 and max(email) = 'pat@example.test' from public.ai_usage));
 select t.ok('member cannot insert usage', t.refused($$insert into public.ai_usage (day, email, model, requests) values (current_date, 'pat@example.test', 'x', 1)$$));
 select t.ok('member cannot edit usage', t.refused('update public.ai_usage set requests = 0'));
 select t.ok('member cannot delete usage', t.refused('delete from public.ai_usage'));
-select public.ai_finish('claude-opus-5-5', 1200, 340, 5600, 78);
+select public.ai_finish(gen_random_uuid(), 0, 0, 0, 0);
+select public.ai_finish(null, 0, 0, 0, 0);
+select t.ok('a made-up or missing ticket changes nothing', (select (input_tokens, output_tokens, requests, finished) = (0::bigint, 0::bigint, 1, 0) from public.ai_usage));
+select public.ai_finish(:'pat_ticket', 1200, 340, 5600, 78);
 select t.ok('ai_finish adds the exact token counts', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (1200::bigint, 340::bigint, 5600::bigint, 78::bigint, 1, 1) from public.ai_usage));
-select public.ai_finish('claude-opus-5-5', 999, 999, 999, 999);
-select t.ok('a second ai_finish for the same request adds nothing', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (1200::bigint, 340::bigint, 5600::bigint, 78::bigint, 1, 1) from public.ai_usage));
-select public.ai_finish('some-model-never-begun', 5, 5, 5, 5);
+select public.ai_finish(:'pat_ticket', 999, 999, 999, 999);
+select public.ai_finish(:'pat_ticket', 0, 0, 0, 0, false);
+select t.ok('a ticket works once: reporting again, or taking it back, adds and removes nothing', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (1200::bigint, 340::bigint, 5600::bigint, 78::bigint, 1, 1) from public.ai_usage));
 select t.ok('ai_finish never creates a row', (select count(*) = 1 from public.ai_usage));
+select t.ok('the old ai_finish that took a model name and no ticket is gone', not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = 'ai_finish' and pg_get_function_identity_arguments(p.oid) like 'p_model%'));
+select t.ok('and cannot be called', t.missing($$select public.ai_finish('claude-opus-5-5'::text, 1::bigint, 1::bigint, 1::bigint, 1::bigint)$$));
 reset role;
 
-select '== abuse: numbers a caller might send to ai_finish';
+select '== abuse: what a member might try with ai_finish';
+-- The relay's request: its ticket stays with the relay. Sam only has the tickets of requests he counts himself.
 select t.act('sam@example.test'); set role authenticated;
-select public.ai_begin('claude-haiku-5-5');
-select public.ai_finish('claude-haiku-5-5', -50000, -1, -7, -9);
+select (public.ai_begin('claude-opus-5-5') ->> 'ticket') as relay_ticket \gset
+select (public.ai_begin('claude-opus-5-5') ->> 'ticket') as sams_own \gset
+select public.ai_finish(:'sams_own', 0, 0, 0, 0);
+select public.ai_finish(:'relay_ticket', 250000, 32000, 0, 0);
+select t.ok('zeroing his own report first cannot wipe out the real one (reporting zeros while the answer is still coming)', (select (input_tokens, output_tokens, requests, finished) = (250000::bigint, 32000::bigint, 2, 2) from public.ai_usage where email = 'sam@example.test'));
+select public.ai_finish(:'relay_ticket', 0, 0, 0, 0);
+select t.ok('the real report cannot then be reported over', (select (input_tokens, output_tokens) = (250000::bigint, 32000::bigint) from public.ai_usage where email = 'sam@example.test'));
+reset role;
+delete from public.ai_usage where email = 'sam@example.test';
+select t.act('sam@example.test'); set role authenticated;
+select (public.ai_begin('claude-haiku-5-5') ->> 'ticket') as tk \gset
+select public.ai_finish(:'tk', -50000, -1, -7, -9);
 select t.ok('negative numbers are ignored', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (0::bigint, 0::bigint, 0::bigint, 0::bigint, 1, 1) from public.ai_usage where email = 'sam@example.test'));
-select public.ai_begin('claude-haiku-5-5');
-select public.ai_finish('claude-haiku-5-5', 9223372036854775807, 9223372036854775807, 9223372036854775807, 9223372036854775807);
-select t.ok('absurd numbers are capped', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) = (2000000::bigint, 200000::bigint, 2000000::bigint, 2000000::bigint) from public.ai_usage where email = 'sam@example.test'));
-select t.ok('ai_finish never changes the request count', (select requests = 2 and finished = 2 from public.ai_usage where email = 'sam@example.test'));
-select public.ai_begin('claude-haiku-5-5');
-select public.ai_finish('claude-haiku-5-5', null, null, null, null);
-select t.ok('missing numbers count as zero', (select (input_tokens, output_tokens, requests, finished) = (2000000::bigint, 200000::bigint, 3, 3) from public.ai_usage where email = 'sam@example.test'));
+select (public.ai_begin('claude-haiku-5-5') ->> 'ticket') as tk \gset
+select public.ai_finish(:'tk', 9223372036854775807, 9223372036854775807, 9223372036854775807, 9223372036854775807);
+select t.ok('absurd numbers are capped at what one request can use (3 million read in all, 96,000 written)', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) = (3000000::bigint, 96000::bigint, 0::bigint, 0::bigint) from public.ai_usage where email = 'sam@example.test'));
+select (public.ai_begin('claude-haiku-5-5') ->> 'ticket') as tk \gset
+select public.ai_finish(:'tk', 1000000, 10, 9000000000000000, 9000000000000000);
+select t.ok('fresh, cached and cache-written reading share that one cap', (select (input_tokens, cache_read_tokens, cache_write_tokens) = (4000000::bigint, 2000000::bigint, 0::bigint) from public.ai_usage where email = 'sam@example.test'));
+select t.ok('ai_finish never changes the request count', (select requests = 3 and finished = 3 from public.ai_usage where email = 'sam@example.test'));
+select (public.ai_begin('claude-haiku-5-5') ->> 'ticket') as tk \gset
+select public.ai_finish(:'tk', null, null, null, null);
+select t.ok('missing numbers count as zero', (select (input_tokens, output_tokens, requests, finished) = (4000000::bigint, 96010::bigint, 4, 4) from public.ai_usage where email = 'sam@example.test'));
+select (public.ai_begin('zzz') ->> 'ticket') as tk \gset
+select public.ai_finish(:'tk', 9e15::bigint, 9e15::bigint, 9e15::bigint, 9e15::bigint);
+select t.ok('a made-up model is filed under "other", never under its own name', (select count(*) = 0 from public.ai_usage where model = 'zzz') and (select requests = 1 and input_tokens = 3000000 and output_tokens = 96000 from public.ai_usage where email = 'sam@example.test' and model = 'other'));
+select public.ai_begin(repeat('a', 64));
 select public.ai_begin(repeat('x', 5000) || '; drop table public.members;');
-select t.ok('a nonsense model name is filed under "other"', (select count(*) = 1 from public.ai_usage where email = 'sam@example.test' and model = 'other'));
+select public.ai_begin('A b');
+select public.ai_begin('');
 select public.ai_begin(null);
-select t.ok('a missing model name is filed under "other" too', (select requests = 2 from public.ai_usage where email = 'sam@example.test' and model = 'other'));
+select t.ok('any other name, long, odd, empty or missing, is "other" too', (select requests = 6 from public.ai_usage where email = 'sam@example.test' and model = 'other') and (select count(*) = 2 from public.ai_usage where email = 'sam@example.test'));
 select t.ok('sam cannot see pat''s usage', (select count(*) = 0 from public.ai_usage where email <> 'sam@example.test'));
 select t.ok('sam''s summary holds only sam', (select bool_and(e ->> 'email' = 'sam@example.test') and count(*) = 2 from jsonb_array_elements(public.ai_usage_summary(30)) e));
+select public.ai_finish(:'pat_ticket', 1, 1, 1, 1);
 reset role;
-select t.ok('pat''s numbers were not touched by sam', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (1200::bigint, 340::bigint, 5600::bigint, 78::bigint, 1, 1) from public.ai_usage where email = 'pat@example.test'));
+select t.ok('pat''s numbers were not touched by sam, even with pat''s ticket', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, requests, finished) = (1200::bigint, 340::bigint, 5600::bigint, 78::bigint, 1, 1) from public.ai_usage where email = 'pat@example.test'));
+
+select '== taking back a request the AI never answered';
+select t.act('sam@example.test'); set role authenticated;
+select (public.ai_begin('claude-sonnet-5-5') ->> 'ticket') as tk \gset
+select t.ok('the request is counted', (public.ai_status() ->> 'used') = '11');
+select public.ai_finish(:'tk', 0, 0, 0, 0, false);
+select t.ok('and taken back', (public.ai_status() ->> 'used') = '10' and (select requests = 0 from public.ai_usage where email = 'sam@example.test' and model = 'claude-sonnet-5-5'));
+select public.ai_finish(:'tk', 0, 0, 0, 0, false);
+select t.ok('only once', (public.ai_status() ->> 'used') = '10');
+select public.ai_finish(gen_random_uuid(), 0, 0, 0, 0, false);
+select t.ok('and never without a real ticket of his own', (public.ai_status() ->> 'used') = '10');
+reset role;
+select t.act('pat@example.test'); set role authenticated;
+select (public.ai_begin('claude-sonnet-5-5') ->> 'ticket') as pats_second \gset
+reset role;
+select t.act('sam@example.test'); set role authenticated;
+select public.ai_finish(:'pats_second', 0, 0, 0, 0, false);
+reset role;
+select t.ok('nor with someone else''s', (select requests = 1 from public.ai_usage where email = 'pat@example.test' and model = 'claude-sonnet-5-5'));
+select t.act('pat@example.test'); set role authenticated;
+select public.ai_finish(:'pats_second', 10, 10, 10, 10);
+reset role;
+delete from public.ai_usage where email = 'pat@example.test' and model = 'claude-sonnet-5-5';
+
+select '== tickets are cleared away';
+select t.ok('every answered or taken-back request has used up its ticket', (select count(*) = 0 from public.ai_tickets where email = 'pat@example.test'));
+insert into public.ai_tickets (day, email, model, created_at) values (public.ai_day() - 2, 'sam@example.test', 'claude-opus-5-5', now() - interval '2 days');
+select t.act('sam@example.test'); set role authenticated;
+select public.ai_begin('claude-opus-5-5');
+reset role;
+select t.ok('a ticket left over from a request that never finished is cleared after a day', (select count(*) = 0 from public.ai_tickets where created_at < now() - interval '1 day'));
 
 select '== an email in capitals is the same person';
 select t.act('Pat@Example.TEST'); set role authenticated;
@@ -145,7 +217,7 @@ select t.ok('a limit below zero is refused', t.refused('update public.ai_setting
 select t.ok('an enormous limit is refused', t.refused('update public.ai_settings set daily_limit = 10001'));
 select t.ok('a nonsense model is refused', t.refused($$update public.ai_settings set model = 'DROP TABLE; --'$$));
 select t.ok('admin cannot delete settings', t.refused('delete from public.ai_settings'));
-select t.ok('admin: ai_begin reports admin', (public.ai_begin('claude-haiku-5-5') - 'used') = '{"allowed": true, "reason": "ok", "limit": 5, "admin": true}'::jsonb);
+select t.ok('admin: ai_begin reports admin', (public.ai_begin('claude-haiku-5-5') - 'used' - 'ticket') = '{"allowed": true, "reason": "ok", "limit": 5, "admin": true}'::jsonb);
 select t.ok('admin: ai_status reports admin', (public.ai_status() ->> 'admin') = 'true');
 reset role;
 
@@ -153,7 +225,7 @@ select '== the daily limit (now 5 a day)';
 select t.act('pat@example.test'); set role authenticated;
 select t.ok('request 3 of 5 allowed', (public.ai_begin('claude-opus-5-5') ->> 'used') = '3');
 select t.ok('request 4 of 5 allowed, on another model, counts toward the same limit', (public.ai_begin('claude-haiku-5-5') ->> 'used') = '4');
-select t.ok('request 5 of 5 allowed', public.ai_begin('claude-opus-5-5') = '{"allowed": true, "reason": "ok", "limit": 5, "used": 5, "admin": false}'::jsonb);
+select t.ok('request 5 of 5 allowed', (public.ai_begin('claude-opus-5-5') - 'ticket') = '{"allowed": true, "reason": "ok", "limit": 5, "used": 5, "admin": false}'::jsonb);
 select t.ok('request 6 is refused', public.ai_begin('claude-opus-5-5') = '{"allowed": false, "reason": "limit", "limit": 5, "used": 5, "admin": false}'::jsonb);
 select t.ok('and refused on any model', (public.ai_begin('claude-haiku-5-5') ->> 'allowed') = 'false');
 select t.ok('refused requests are not counted', (select sum(requests) = 5 from public.ai_usage));
@@ -163,13 +235,14 @@ reset role;
 select '== a new day';
 update public.ai_usage set day = day - 1 where email = 'pat@example.test';
 select t.act('pat@example.test'); set role authenticated;
-select t.ok('yesterday''s requests do not count today', public.ai_begin('claude-sonnet-5-5') = '{"allowed": true, "reason": "ok", "limit": 5, "used": 1, "admin": false}'::jsonb);
+select t.ok('yesterday''s requests do not count today', (public.ai_begin('claude-sonnet-5-5') - 'ticket') = '{"allowed": true, "reason": "ok", "limit": 5, "used": 1, "admin": false}'::jsonb);
 select t.ok('ai_status starts from the new day', (public.ai_status() ->> 'used') = '1');
 -- A request on a model with a row only yesterday (began before midnight, finished after it).
 reset role;
 update public.ai_usage set requests = requests + 1 where email = 'pat@example.test' and model = 'claude-haiku-5-5';
+insert into public.ai_tickets (day, email, model) values (public.ai_day() - 1, 'pat@example.test', 'claude-haiku-5-5') returning ticket as late_ticket \gset
 select t.act('pat@example.test'); set role authenticated;
-select public.ai_finish('claude-haiku-5-5', 11, 22, 33, 44);
+select public.ai_finish(:'late_ticket', 11, 22, 33, 44);
 select t.ok('a request that began before midnight is added to yesterday', (select (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) = (11::bigint, 22::bigint, 33::bigint, 44::bigint) and day = public.ai_day() - 1 from public.ai_usage where model = 'claude-haiku-5-5'));
 select t.ok('the 30-day summary still includes yesterday', (select sum((e ->> 'requests')::int) = 7 and sum((e ->> 'requests_today')::int) = 1 from jsonb_array_elements(public.ai_usage_summary(30)) e));
 select t.ok('a 1-day summary is today only', (select sum((e ->> 'requests')::int) = 1 from jsonb_array_elements(public.ai_usage_summary(1)) e));
@@ -183,12 +256,15 @@ update public.ai_settings set daily_limit = 300, model = null where id = 'main';
 reset role;
 
 select '== someone removed from the team';
+select t.act('sam@example.test'); set role authenticated;
+select (public.ai_begin('claude-haiku-5-5') ->> 'ticket') as sams_last \gset
+reset role;
 delete from public.members where email = 'sam@example.test';
 select t.act('sam@example.test'); set role authenticated;
 select t.ok('a removed person is refused', (public.ai_begin('claude-haiku-5-5') ->> 'reason') = 'not_member');
 select t.ok('a removed person no longer sees their old usage', (select count(*) = 0 from public.ai_usage));
-select public.ai_finish('other', 5, 5, 5, 5);
+select public.ai_finish(:'sams_last', 5, 5, 5, 5);
 reset role;
-select t.ok('and cannot add to it', (select sum(input_tokens) = 2000000 from public.ai_usage where email = 'sam@example.test'));
+select t.ok('and cannot add to it, even with a ticket from before', (select sum(input_tokens) = 7000000 from public.ai_usage where email = 'sam@example.test'));
 
 drop schema t cascade;

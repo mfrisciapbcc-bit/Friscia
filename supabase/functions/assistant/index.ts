@@ -43,7 +43,8 @@
 // ---------------------------------------------------------------------------
 
 // The models an admin can choose on the Team page.
-// KEEP IN STEP with the ids in src/lib/aiModels.ts (tests/relay/relay-test.mjs fails if they differ).
+// KEEP IN STEP with the ids in src/lib/aiModels.ts and in public.ai_model() in
+// supabase/schema.sql (tests/relay/relay-test.mjs fails if they differ).
 const ALLOWED_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
 
 // The longest answer one request may ask for. Larger values are brought down to this.
@@ -79,6 +80,14 @@ const PASSED_BACK = ['content-type', 'retry-after', 'retry-after-ms', 'request-i
 // deno-lint-ignore no-explicit-any
 const runtime = globalThis as any;
 const env = (name: string): string => String(runtime.Deno?.env?.get(name) ?? '').trim();
+
+/**
+ * Can the saved AI key be sent at all? A key is plain letters, digits and
+ * dashes. One pasted with curly quotes, a space or a line break in the middle,
+ * or an invisible character from an email or a document, cannot go in a
+ * request; Anthropic would never see it, so it is treated as a rejected key.
+ */
+const usableKey = (key: string): boolean => /^[\x21-\x7e]{1,500}$/.test(key);
 const anthropicBase = (): string => (env('ANTHROPIC_BASE_URL') || 'https://api.anthropic.com').replace(/\/+$/, '');
 const supabaseBase = (): string => env('SUPABASE_URL').replace(/\/+$/, '');
 
@@ -120,6 +129,7 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 
 // Errors this function makes itself. They look like Anthropic's errors, plus a
 // "relay" code the app goes by. They are never worth retrying automatically.
+// These six codes are the whole list agreed with the app; do not add to it here alone.
 const RELAY_ERRORS: Record<string, [number, string]> = {
   not_signed_in: [401, 'authentication_error'],
   not_on_team: [403, 'permission_error'],
@@ -127,13 +137,21 @@ const RELAY_ERRORS: Record<string, [number, string]> = {
   not_set_up: [503, 'api_error'],
   key_rejected: [502, 'api_error'],
   bad_request: [400, 'invalid_request_error'],
-  // The database or the AI service could not be reached at all. Trying again later is the only fix.
-  unavailable: [503, 'api_error'],
 };
 
 function refuse(code: string, message: string, extra: Json = {}, status?: number): Response {
   const [defaultStatus, type] = RELAY_ERRORS[code];
   return json(status ?? defaultStatus, { type: 'error', error: { type, message }, relay: code, ...extra }, { 'x-should-retry': 'false' });
+}
+
+/**
+ * A passing problem: the team database or Anthropic could not be reached, or
+ * something unexpected went wrong here. It is answered the way Anthropic
+ * answers its own passing trouble (a 5xx "api_error", no relay code, no
+ * "do not retry"), so the app's AI library simply tries again in a moment.
+ */
+function trouble(message: string, status = 503): Response {
+  return json(status, { type: 'error', error: { type: 'api_error', message } });
 }
 
 const SAY = {
@@ -142,6 +160,7 @@ const SAY = {
   noKey: 'The assistant has not been set up yet. An admin can finish setting it up on the Team page.',
   noDatabase: 'The assistant needs a database update before it can be used. An admin can see what to do on the Team page.',
   keyRejected: 'The AI key saved for the assistant is not being accepted. An admin needs to save a new one.',
+  keyUnusable: 'The AI key saved for the assistant cannot be used as it is. An admin needs to save it again, copied exactly.',
   noDatabaseAnswer: 'The assistant could not reach the team database. Try again in a minute.',
   noAnthropicAnswer: 'The assistant could not reach the AI service. Try again in a minute.',
   wrongAddress: 'The assistant only answers chat requests (POST /v1/messages) and connection checks (GET /health).',
@@ -216,6 +235,36 @@ function toolProblem(tool: unknown): string | null {
   return null;
 }
 
+// How deeply a request may nest. A real conversation goes about ten levels
+// deep; far deeper than this could not even be passed on (it overflows).
+const MAX_DEPTH = 200;
+
+/**
+ * A tool can also be defined part-way through a conversation: in a
+ * "tool_addition" block, and inside the "tool_changes" a summarised
+ * ("compaction") block carries. The same rule applies wherever one appears, so
+ * the whole request is searched for tool definitions, at any depth. It walks
+ * with a list rather than calling itself, so nothing can make it overflow.
+ */
+function toolsAddedOnTheWay(request: Json): string | null {
+  const waiting: Array<[unknown, number]> = [[request, 0]];
+  while (waiting.length > 0) {
+    const [value, depth] = waiting.pop() as [unknown, number];
+    if (depth > MAX_DEPTH) return 'The conversation is nested too deeply to send.';
+    if (Array.isArray(value)) {
+      for (const item of value) if (typeof item === 'object' && item !== null) waiting.push([item, depth + 1]);
+      continue;
+    }
+    const obj = value as Json;
+    if (obj.type === 'tool_definition') {
+      const problem = toolProblem(obj.definition);
+      if (problem) return problem;
+    }
+    for (const item of Object.values(obj)) if (typeof item === 'object' && item !== null) waiting.push([item, depth + 1]);
+  }
+  return null;
+}
+
 /** Returns a plain sentence saying what is wrong, or null when the request may go ahead. May lower max_tokens. */
 function problemWith(body: unknown): string | null {
   if (!isObject(body)) return 'The request has to be a JSON object.';
@@ -236,17 +285,8 @@ function problemWith(body: unknown): string | null {
     }
   }
   if (!Array.isArray(body.messages)) return '"messages" has to be a list.';
-  // A tool can also be defined part-way through a conversation; the same rule applies there.
-  for (const message of body.messages) {
-    if (!isObject(message) || !Array.isArray(message.content)) continue;
-    for (const block of message.content) {
-      if (!isObject(block) || block.type !== 'tool_addition' || !isObject(block.tool)) continue;
-      if (block.tool.type === 'tool_definition') {
-        const problem = toolProblem(block.tool.definition);
-        if (problem) return problem;
-      }
-    }
-  }
+  const added = toolsAddedOnTheWay(body);
+  if (added) return added;
   if (body.fallbacks != null && body.fallbacks !== 'default') {
     if (!Array.isArray(body.fallbacks)) return '"fallbacks" has to be "default" or a list.';
     for (const entry of body.fallbacks) {
@@ -309,6 +349,19 @@ const count = (v: unknown): number | null => (typeof v === 'number' && Number.is
 
 function takeUsage(tally: Tally, usage: unknown): void {
   if (!isObject(usage)) return;
+  // When the AI made more than one pass for this answer (it summarised a long
+  // conversation first, or a model declined and another took over), the
+  // top-level numbers cover only the last pass and "iterations" lists every
+  // pass, each of which is billed. Then the passes are added up instead.
+  if (Array.isArray(usage.iterations) && usage.iterations.length > 0) {
+    const sum = (field: string): number =>
+      (usage.iterations as unknown[]).reduce<number>((total, pass) => total + (isObject(pass) ? (count(pass[field]) ?? 0) : 0), 0);
+    tally.input = sum('input_tokens');
+    tally.output = sum('output_tokens');
+    tally.cacheRead = sum('cache_read_input_tokens');
+    tally.cacheWrite = sum('cache_creation_input_tokens');
+    return;
+  }
   // Anthropic sends running totals for the whole message, so later numbers replace earlier ones.
   tally.input = count(usage.input_tokens) ?? tally.input;
   tally.output = count(usage.output_tokens) ?? tally.output;
@@ -398,19 +451,22 @@ async function chat(req: Request, url: URL): Promise<Response> {
   const model = request.model as string;
 
   const key = env('ANTHROPIC_API_KEY');
-  if (!key) {
-    // Not set up yet. Still make sure the caller is someone who should be told so; nothing is counted.
+  if (!key || !usableKey(key)) {
+    // Not set up yet, or the saved key cannot be sent. Still make sure the caller is someone who
+    // should be told so; nothing is counted.
     const status = await database('ai_status', {}, who);
     if (status.status === 401) return refuse('not_signed_in', SAY.signIn);
     if (status.status === 200 && isObject(status.data) && status.data.member !== true) return refuse('not_on_team', SAY.notOnTeam);
-    return refuse('not_set_up', SAY.noKey);
+    if (!key) return refuse('not_set_up', SAY.noKey);
+    console.error('assistant: the saved AI key has a character in it that cannot be sent (check the ANTHROPIC_API_KEY secret).');
+    return refuse('key_rejected', SAY.keyUnusable);
   }
 
   // Who is asking, are they on the team, are they under today's limit? Counts the request if so.
   const begin = await database('ai_begin', { p_model: model }, who);
   if (begin.status === 401) return refuse('not_signed_in', SAY.signIn);
   if (notInstalled(begin)) return refuse('not_set_up', SAY.noDatabase);
-  if (begin.status !== 200 || !isObject(begin.data)) return refuse('unavailable', SAY.noDatabaseAnswer);
+  if (begin.status !== 200 || !isObject(begin.data)) return trouble(SAY.noDatabaseAnswer);
   const verdict = begin.data;
   if (verdict.allowed !== true) {
     if (verdict.reason === 'limit') {
@@ -423,6 +479,20 @@ async function chat(req: Request, url: URL): Promise<Response> {
     }
     return refuse('not_on_team', SAY.notOnTeam);
   }
+  // The ticket this request reports its usage with (see ai_finish in schema.sql). It stays here:
+  // it is never sent to the app, so nobody can report over this request's numbers.
+  const ticket = typeof verdict.ticket === 'string' && verdict.ticket.length <= 100 ? verdict.ticket : null;
+  if (!ticket) console.error('assistant: the database gave no ticket; usage will not be recorded (run the latest schema.sql).');
+  /** Takes back the request just counted, for one Anthropic never answered. Runs on after the reply has gone. */
+  const takeBack = () => {
+    if (!ticket) return;
+    const done = database('ai_finish', { p_ticket: ticket, p_answered: false }, who).then(() => {});
+    try {
+      runtime.EdgeRuntime?.waitUntil?.(done);
+    } catch {
+      // not on Supabase: the promise simply runs
+    }
+  };
 
   // Pass it on. Only the body, the query string and Anthropic's own two headers go with it;
   // nothing the caller sent to identify themselves ever reaches Anthropic.
@@ -445,12 +515,19 @@ async function chat(req: Request, url: URL): Promise<Response> {
       signal: stop.signal,
     });
   } catch {
-    return refuse('unavailable', SAY.noAnthropicAnswer);
+    req.signal?.removeEventListener('abort', onGone);
+    // The person stopped before any answer came. Anthropic may already have started, so it stays counted.
+    if (stop.signal.aborted) return trouble('The question was stopped before the AI service answered.');
+    // Anthropic could not be reached, so the request is not held against the person: the app tries again by itself.
+    takeBack();
+    return trouble(SAY.noAnthropicAnswer);
   }
   if (answer.status === 401) {
     // Anthropic turned the saved key away. This must not look like the person's own sign-in failing.
+    req.signal?.removeEventListener('abort', onGone);
     await answer.body?.cancel().catch(() => {});
     console.error('assistant: Anthropic rejected the saved AI key (401).');
+    takeBack();
     return refuse('key_rejected', SAY.keyRejected);
   }
 
@@ -494,9 +571,9 @@ async function chat(req: Request, url: URL): Promise<Response> {
     }
     // An answer that was stopped part-way never sends its final count, so estimate it (about four characters a token).
     if (!tally.complete) tally.output = Math.max(tally.output, Math.ceil(tally.characters / 4));
-    if (tally.input + tally.output + tally.cacheRead + tally.cacheWrite === 0) return recorded();
+    if (!ticket || tally.input + tally.output + tally.cacheRead + tally.cacheWrite === 0) return recorded();
     database('ai_finish', {
-      p_model: model,
+      p_ticket: ticket,
       p_input_tokens: tally.input,
       p_output_tokens: tally.output,
       p_cache_read_tokens: tally.cacheRead,
@@ -584,7 +661,7 @@ async function health(req: Request, url: URL): Promise<Response> {
     member = isMember.status === 200 && isMember.data === true;
     admin = isAdmin.status === 200 && isAdmin.data === true;
   } else {
-    return refuse('unavailable', SAY.noDatabaseAnswer);
+    return trouble(SAY.noDatabaseAnswer);
   }
 
   const deep = url.searchParams.get('deep') === '1';
@@ -593,7 +670,7 @@ async function health(req: Request, url: URL): Promise<Response> {
     member,
     admin,
     hasKey: key !== '',
-    keyWorks: admin && deep && key ? await keyWorks(key) : null,
+    keyWorks: admin && deep && key ? (usableKey(key) ? await keyWorks(key) : false) : null,
     database: installed,
     models: ALLOWED_MODELS,
     limit,
@@ -614,7 +691,7 @@ async function handle(req: Request): Promise<Response> {
   } catch (err) {
     // Never the request, the answer, a token or a key: only what kind of thing went wrong.
     console.error(`assistant: unexpected problem (${err instanceof Error ? err.name : 'unknown'}).`);
-    return refuse('unavailable', 'The assistant ran into a problem. Try again in a minute.');
+    return trouble('The assistant ran into a problem. Try again in a minute.', 500);
   }
 }
 

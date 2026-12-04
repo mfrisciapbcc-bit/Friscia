@@ -377,6 +377,7 @@ export interface AssistantHealth {
 /**
  * Where setting up the assistant has got to, as one answer:
  *   working        everything is connected
+ *   paused         everything is connected, but the daily limit is 0, so nobody can use it
  *   not_added      the "assistant" function is not there (the address answers "not found")
  *   no_answer      the team database answers but the function gave nothing a browser may read:
  *                  not added yet, or Supabase's own sign-in check is still switched on for it
@@ -392,6 +393,7 @@ export interface AssistantHealth {
  */
 export type AssistantState =
   | 'working'
+  | 'paused'
   | 'not_added'
   | 'no_answer'
   | 'sign_in_check'
@@ -477,7 +479,9 @@ export async function checkAssistant(): Promise<AssistantCheck> {
             ? 'out_of_date'
             : health.keyWorks === null
               ? 'key_untested'
-              : 'working';
+              : health.limit === 0
+                ? 'paused'
+                : 'working';
   return { state, health };
 }
 

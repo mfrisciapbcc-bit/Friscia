@@ -183,6 +183,20 @@ function relayErrorProblem(r, code, status, type) {
   if (!(r.headers.get('content-type') ?? '').includes('application/json')) return 'not JSON';
   return '';
 }
+/** A passing problem (something could not be reached): Anthropic's own shape for passing trouble, no relay code, retry allowed. */
+function troubleProblem(r, status = 503) {
+  if (r.status !== status) return `status ${r.status}`;
+  if (r.json?.type !== 'error' || r.json.error?.type !== 'api_error') return `body ${r.text.slice(0, 120)}`;
+  if ('relay' in (r.json ?? {})) return `relay code ${r.json.relay}`;
+  if (!plainSentence(r.json.error?.message)) return `message "${r.json.error?.message}"`;
+  if (r.headers.get('x-should-retry') === 'false') return 'x-should-retry is false';
+  if (r.headers.get('access-control-allow-origin') !== '*') return 'no allow-origin';
+  return '';
+}
+function isTrouble(name, r, status) {
+  const problem = troubleProblem(r, status);
+  check(name, problem === '', problem);
+}
 function isRelayError(name, r, code, status, type) {
   const problem = relayErrorProblem(r, code, status, type);
   check(name, problem === '', problem);
@@ -196,7 +210,13 @@ async function finishesAfter(m, n = 1) {
   await sleep(120); // long enough for a second, unwanted, record to show up
   return dbCalls(m, 'ai_finish');
 }
-const finishArgs = (u) => ({ p_model: 'claude-opus-5-5', p_input_tokens: u.input_tokens, p_output_tokens: u.output_tokens, p_cache_read_tokens: u.cache_read_input_tokens, p_cache_write_tokens: u.cache_creation_input_tokens });
+const finishArgs = (u) => ({ p_input_tokens: u.input_tokens, p_output_tokens: u.output_tokens, p_cache_read_tokens: u.cache_read_input_tokens, p_cache_write_tokens: u.cache_creation_input_tokens });
+/** What a usage report said, once its ticket is known to be the one ai_begin gave for that same person. */
+const reported = (f) => {
+  if (!f?.ticketOk) return { notTheTicketItWasGiven: f?.args?.p_ticket ?? null };
+  const { p_ticket: _ticket, ...rest } = f.args;
+  return rest;
+};
 const usageOf = (scenario) => ({ ...USAGE[scenario].start, ...USAGE[scenario].end });
 
 const sdk = (who = MEMBER, options = {}) => new Anthropic({ baseURL: RELAY, authToken: who, apiKey: null, defaultHeaders: { apikey: PUBLISHABLE }, maxRetries: 2, ...options });
@@ -225,6 +245,13 @@ async function sourceChecks() {
   const appModels = [...readFileSync(new URL('../../src/lib/aiModels.ts', import.meta.url), 'utf8').matchAll(/\bid:\s*'(claude-[a-z0-9.-]+)'/g)].map((m) => m[1]);
   const relayModels = /const ALLOWED_MODELS = \[([^\]]*)\]/.exec(source)?.[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter(Boolean) ?? [];
   check('its list of allowed models matches src/lib/aiModels.ts', appModels.length >= 3 && same([...appModels].sort(), [...relayModels].sort()), { appModels, relayModels });
+  const schema = readFileSync(new URL('../../supabase/schema.sql', import.meta.url), 'utf8');
+  const dbModels = /function public\.ai_model[\s\S]*?p_model in \(([^)]*)\)/.exec(schema)?.[1].split(',').map((x) => x.trim().replace(/'/g, '')) ?? [];
+  check('and so does the database\'s list (public.ai_model in schema.sql)', same([...dbModels].sort(), [...relayModels].sort()), { dbModels, relayModels });
+  const SIX = ['bad_request', 'daily_limit', 'key_rejected', 'not_on_team', 'not_set_up', 'not_signed_in'];
+  const declared = [.../const RELAY_ERRORS[^}]*\}/.exec(code)?.[0].matchAll(/^\s+(\w+):/gm) ?? []].map((x) => x[1]).sort();
+  const used = [...new Set([...code.matchAll(/refuse\('(\w+)'/g)].map((x) => x[1]))].sort();
+  check('it only ever answers with the six relay codes the contract lists', same(declared, SIX) && used.every((c) => SIX.includes(c)), { declared, used });
   return relayModels;
 }
 
@@ -265,18 +292,24 @@ async function contractErrors() {
   db.state.missing = false;
 
   m = mark();
+  const usedBeforeRejected = db.state.used['member@example.test'] ?? 0;
   const rejected = await call('/v1/messages', { body: ask('e401') });
   isRelayError('Anthropic turns the saved key away: key_rejected', rejected, 'key_rejected', 502, 'api_error');
   check('key_rejected does not look like a sign-in problem', rejected.status !== 401 && rejected.json?.error?.type !== 'authentication_error' && !/sign/i.test(rejected.json?.error?.message ?? ''));
   const rejectedSdk = await sdkError(() => sdk().beta.messages.create(ask('e401')));
   check('the SDK does not see key_rejected as its own sign-in failing', rejectedSdk instanceof Anthropic.APIError && !(rejectedSdk instanceof Anthropic.AuthenticationError) && rejectedSdk.error?.relay === 'key_rejected', String(rejectedSdk));
   check('key_rejected is not retried', sentOn(m).length === 2, sentOn(m).length);
+  await until(() => dbCalls(m, 'ai_finish').length >= 2);
+  check('a request the saved key could not pay for is not held against the person', (db.state.used['member@example.test'] ?? 0) === usedBeforeRejected && dbCalls(m, 'ai_finish').every((f) => f.ticketOk && f.args.p_answered === false), { before: usedBeforeRejected, after: db.state.used['member@example.test'], finishes: dbCalls(m, 'ai_finish').map((f) => f.args) });
 
   db.state.down = true;
   m = mark();
   const down = await call('/v1/messages', { body: ask() });
-  isRelayError('the database is not answering: unavailable (an extra code)', down, 'unavailable', 503, 'api_error');
+  isTrouble('the database is not answering: a passing 503, with no relay code beyond the six agreed', down, 503);
   check('nothing is sent to Anthropic when the database cannot be asked', sentOn(m).length === 0);
+  m = mark();
+  const downSdk = await sdkError(() => sdk(MEMBER, { maxRetries: 2 }).beta.messages.create(ask()));
+  check('the SDK tries a passing problem again by itself (three tries), then reports it', downSdk instanceof Anthropic.InternalServerError && downSdk.error?.relay === undefined && dbCalls(m, 'ai_begin').length === 3, `${String(downSdk)} after ${dbCalls(m, 'ai_begin').length} tries`);
   db.state.down = false;
 }
 
@@ -327,8 +360,11 @@ async function streaming() {
   check('it is an event stream with the request id passed back', (res.headers.get('content-type') ?? '').startsWith('text/event-stream') && res.headers.get('request-id') === 'req_mock_stream' && res.headers.get('anthropic-organization-id') === 'org-mock' && exposes(res, 'request-id') && exposes(res, 'anthropic-organization-id'));
   check('it arrives progressively: first piece while Anthropic is still answering, then spread out', anthropicStillTalking === true && arrivals.length >= 5 && arrivals.at(-1) - arrivals[0] >= 350, { pieces: arrivals.length, firstMs: arrivals[0], lastMs: arrivals.at(-1) });
   let finishes = await finishesAfter(m);
-  check('the exact token counts are recorded, once', finishes.length === 1 && same(finishes[0].args, finishArgs(usageOf('hello'))) && finishes[0].email === 'member@example.test', finishes.map((f) => f.args));
+  check('the exact token counts are recorded, once', finishes.length === 1 && same(reported(finishes[0]), finishArgs(usageOf('hello'))) && finishes[0].email === 'member@example.test', finishes.map((f) => f.args));
   check('the request was counted once before it was sent', dbCalls(m, 'ai_begin').length === 1 && same(dbCalls(m, 'ai_begin')[0].args, { p_model: 'claude-opus-5-5' }));
+  const ticket = dbCalls(m, 'ai_begin')[0].ticket;
+  check('usage is reported with the ticket the database gave for this request', finishes[0]?.args.p_ticket === ticket && finishes[0].ticketOk);
+  check('the ticket is never sent back to the person asking', !text.includes(ticket) && ![...res.headers.values()].some((v) => v.includes(ticket)));
 
   m = mark();
   const stream = sdk().beta.messages.stream(ask('hello'));
@@ -345,7 +381,7 @@ async function streaming() {
   check('the SDK sees the final usage', message.usage.input_tokens === 1234 && message.usage.output_tokens === 57 && message.usage.cache_read_input_tokens === 5000 && message.usage.cache_creation_input_tokens === 200, message.usage);
   check('the SDK\'s address and version header reach Anthropic', sentOn(m)[0].url === '/v1/messages' && sentOn(m)[0].headers['anthropic-version'] === '2026-10-21' && sentOn(m)[0].body.stream === true, { url: sentOn(m)[0].url, version: sentOn(m)[0].headers['anthropic-version'] });
   finishes = await finishesAfter(m);
-  check('the SDK request is recorded once with exact counts', finishes.length === 1 && same(finishes[0].args, finishArgs(usageOf('hello'))), finishes.map((f) => f.args));
+  check('the SDK request is recorded once with exact counts', finishes.length === 1 && same(reported(finishes[0]), finishArgs(usageOf('hello'))), finishes.map((f) => f.args));
 
   m = mark();
   const tool = { name: 'find_items', description: 'Find items on a project.', input_schema: { type: 'object', properties: { tool: { type: 'string' }, status: { type: 'string' }, limit: { type: 'integer' } }, required: ['tool'] } };
@@ -354,23 +390,29 @@ async function streaming() {
   check('a tool call streams through and is put back together', toolMessage.stop_reason === 'tool_use' && use?.name === 'find_items' && same(use.input, { tool: 'rfis', status: 'open', limit: 20 }), toolMessage.content);
   check('the app\'s own tools are passed on to Anthropic', same(sentOn(m)[0].body.tools?.map((t) => t.name), ['find_items', 'open_item']));
   finishes = await finishesAfter(m);
-  check('counts are right when the closing event only repeats the output count', finishes.length === 1 && same(finishes[0].args, finishArgs(usageOf('tool'))), finishes.map((f) => f.args));
+  check('counts are right when the closing event only repeats the output count', finishes.length === 1 && same(reported(finishes[0]), finishArgs(usageOf('tool'))), finishes.map((f) => f.args));
 
   m = mark();
   const split = await call('/v1/messages', { body: ask('split', { stream: true }) });
   finishes = await finishesAfter(m);
   check('an answer cut into awkward fragments (mid-line, mid-character) is passed on intact', split.text === sentOn(m)[0].sent && split.text.includes('Zoë says: use ½” conduit — see détail 4/A-501. ✔'));
-  check('and its counts are still read correctly', finishes.length === 1 && same(finishes[0].args, finishArgs(usageOf('split'))), finishes.map((f) => f.args));
+  check('and its counts are still read correctly', finishes.length === 1 && same(reported(finishes[0]), finishArgs(usageOf('split'))), finishes.map((f) => f.args));
 
   m = mark();
   await call('/v1/messages', { body: ask('noevent', { stream: true }) });
   finishes = await finishesAfter(m);
-  check('counts are read even when the "event:" lines are missing', finishes.length === 1 && same(finishes[0].args, finishArgs(usageOf('hello'))), finishes.map((f) => f.args));
+  check('counts are read even when the "event:" lines are missing', finishes.length === 1 && same(reported(finishes[0]), finishArgs(usageOf('hello'))), finishes.map((f) => f.args));
 
   m = mark();
   const withBetas = await sdk().beta.messages.stream(ask('hello', { betas: ['server-side-fallback-2026-07-01'], fallbacks: [{ model: 'claude-sonnet-5-5' }] })).finalMessage();
   check('the SDK\'s beta header and fallback models reach Anthropic', withBetas.stop_reason === 'end_turn' && sentOn(m)[0].headers['anthropic-beta'] === 'server-side-fallback-2026-07-01' && same(sentOn(m)[0].body.fallbacks, [{ model: 'claude-sonnet-5-5' }]) && sentOn(m)[0].body.betas === undefined, { beta: sentOn(m)[0].headers['anthropic-beta'], body: Object.keys(sentOn(m)[0].body) });
   await finishesAfter(m);
+
+  m = mark();
+  const handedOver = await sdk().beta.messages.stream(ask('fallback', { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })).finalMessage();
+  check('an answer another model took over part-way streams through whole', handedOver.content.map((b) => b.type).join(',') === 'text,fallback,text' && handedOver.usage.iterations?.length === 2, handedOver.content.map((b) => b.type));
+  finishes = await finishesAfter(m);
+  check('its tokens are recorded for both passes (the declined one is billed too), not just the last', finishes.length === 1 && same(reported(finishes[0]), finishArgs(USAGE.fallback.total)), finishes.map((f) => f.args));
 
   m = mark();
   const refusal = await sdk().beta.messages.stream(ask('stop:refusal')).finalMessage();
@@ -383,7 +425,7 @@ async function streaming() {
   const broke = await sdkError(() => sdk().beta.messages.stream(ask('midstream')).finalMessage());
   check('an error part-way through a streamed answer reaches the SDK as Anthropic\'s error', broke instanceof Anthropic.APIError && /overloaded/i.test(JSON.stringify(broke.error ?? broke.message)), String(broke));
   finishes = await finishesAfter(m);
-  check('what it used before the error is recorded (output estimated from the text seen)', finishes.length === 1 && same(finishes[0].args, { ...finishArgs(usageOf('slow')), p_output_tokens: 15 }), finishes.map((f) => f.args));
+  check('what it used before the error is recorded (output estimated from the text seen)', finishes.length === 1 && same(reported(finishes[0]), { ...finishArgs(usageOf('slow')), p_output_tokens: 15 }), finishes.map((f) => f.args));
 
   m = mark();
   const dropped = await fetch(`${RELAY}/v1/messages`, { method: 'POST', headers: { authorization: `Bearer ${MEMBER}`, apikey: PUBLISHABLE, 'content-type': 'application/json' }, body: JSON.stringify(ask('drop', { stream: true })) });
@@ -406,12 +448,16 @@ async function notStreamed() {
   const r = await call('/v1/messages', { body: ask('hello') });
   check('a whole answer comes back unchanged', r.status === 200 && r.text === sentOn(m)[0].sent && r.json?.content?.[0]?.text === 'Three RFIs are open on the Library job.' && (r.headers.get('content-type') ?? '').includes('application/json'));
   let finishes = await finishesAfter(m);
-  check('its exact counts are recorded, once', finishes.length === 1 && same(finishes[0].args, finishArgs(USAGE.whole)), finishes.map((f) => f.args));
+  check('its exact counts are recorded, once', finishes.length === 1 && same(reported(finishes[0]), finishArgs(USAGE.whole)), finishes.map((f) => f.args));
   m = mark();
   const message = await sdk().beta.messages.create(ask('hello', { model: 'claude-haiku-5-5' }));
   check('the SDK gets a whole answer (client.beta.messages.create)', message.content[0].text === 'Three RFIs are open on the Library job.' && message.usage.output_tokens === 19 && message.model === 'claude-haiku-5-5');
   finishes = await finishesAfter(m);
-  check('usage is recorded against the model that was asked for', finishes.length === 1 && finishes[0].args.p_model === 'claude-haiku-5-5' && dbCalls(m, 'ai_begin')[0].args.p_model === 'claude-haiku-5-5');
+  check('usage is recorded against the model that was asked for', finishes.length === 1 && finishes[0].ticketOk && finishes[0].model === 'claude-haiku-5-5' && dbCalls(m, 'ai_begin')[0].args.p_model === 'claude-haiku-5-5');
+  m = mark();
+  const compacted = await sdk().beta.messages.create(ask('compact'));
+  finishes = await finishesAfter(m);
+  check('a whole answer that summarised the conversation first records the summary pass too', compacted.usage.iterations?.length === 2 && finishes.length === 1 && same(reported(finishes[0]), finishArgs(USAGE.compact.total)), finishes.map((f) => f.args));
 }
 
 async function recordingDoesNotDelay() {
@@ -495,6 +541,16 @@ async function headerHygiene() {
   await finishesAfter(m);
 }
 
+/** A conversation whose earlier part was summarised by the API, carrying the tool changes the summary reports. */
+const summarised = (toolChanges) => ({
+  messages: [
+    { role: 'user', content: 'What is open on the Library job?' },
+    { role: 'assistant', content: [{ type: 'compaction', content: 'Summary of the conversation so far.', encrypted_content: 'x', signature: 'sig', tool_changes: toolChanges }] },
+    { role: 'user', content: `${QUESTION}? [[hello]]` },
+  ],
+});
+const defined = (definition) => ({ type: 'tool_addition', tool: { type: 'tool_definition', definition } });
+
 async function refusals() {
   section('what the relay refuses to pass on');
   const tool = { name: 'find_items', description: 'Find items.', input_schema: { type: 'object', properties: {} } };
@@ -514,6 +570,10 @@ async function refusals() {
     ['a region override', ask('hello', { inference_geo: 'us' })],
     ['a setting it has never heard of', ask('hello', { some_new_thing: true })],
     ['a built-in tool added part-way through the conversation', ask('hello', { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'tool_addition', tool: { type: 'tool_definition', definition: { type: 'web_fetch_20250910', name: 'web_fetch' } } }] }] })],
+    ['a built-in tool tucked into a summary block\'s tool changes', ask('hello', summarised([defined({ type: 'web_search_20260318', name: 'web_search', max_uses: 50 })]))],
+    ['an MCP toolset tucked into a summary block\'s tool changes', ask('hello', summarised([defined({ type: 'mcp_toolset', mcp_server_name: 'x' })]))],
+    ['a built-in tool hidden deeper still (inside a tool result)', ask('hello', { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'ok' }, defined({ type: 'code_execution_20250825', name: 'code_execution' })] }] }] })],
+    ['a tool definition that is not even an object', ask('hello', summarised([{ type: 'tool_addition', tool: { type: 'tool_definition', definition: 'web_search' } }]))],
     ['a fallback to a model outside the list', ask('hello', { fallbacks: [{ model: 'claude-opus-4-1' }] })],
     ['a fallback with a dearer speed', ask('hello', { fallbacks: [{ model: 'claude-sonnet-5-5', speed: 'fast' }] })],
     ['tools that are not a list', ask('hello', { tools: { name: 'x' } })],
@@ -541,6 +601,17 @@ async function refusals() {
   r = await call('/v1/messages', { body: ask('hello', { max_tokens: 32000, fallbacks: 'default', speed: 'standard', mcp_servers: [], container: null }) });
   check('max_tokens of 32000 or less is left alone, and harmless defaults are allowed', r.status === 200 && sentOn(mm)[0].body.max_tokens === 32000 && sentOn(mm)[0].body.fallbacks === 'default');
   await finishesAfter(mm);
+  mm = mark();
+  const ownTools = summarised([defined({ name: 'find_items', description: 'Find items.', input_schema: { type: 'object', properties: {} } }), defined({ ...tool, name: 'open_item', type: 'custom' }), { type: 'tool_addition', tool: { type: 'tool_reference', name: 'find_items' } }, { type: 'tool_removal', tool: { type: 'tool_reference', name: 'open_item' } }]);
+  r = await call('/v1/messages', { body: ask('hello', ownTools) });
+  check('a summary block whose tool changes are only the app\'s own tools goes through unchanged', r.status === 200 && same(sentOn(mm)[0]?.body.messages, ownTools.messages), r.text.slice(0, 160));
+  await finishesAfter(mm);
+  mm = mark();
+  // Written out by hand: a body this deep cannot even be made with JSON.stringify.
+  const deep = `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":${'['.repeat(20000)}${']'.repeat(20000)}}]}`;
+  r = await call('/v1/messages', { raw: deep });
+  check('a request nested 20,000 levels deep is refused in plain words, not a crash', relayErrorProblem(r, 'bad_request', 400, 'invalid_request_error') === '' && /nested too deeply/.test(r.json?.error?.message ?? ''), `${r.status} ${r.text.slice(0, 160)}`);
+  check('and it was not counted against the person', sentOn(mm).length === 0 && dbCalls(mm).length === 0);
 
   mm = mark();
   const big = JSON.stringify(ask('hello', { system: 'x'.repeat(10 * 1024 * 1024 + 10) }));
@@ -656,7 +727,7 @@ async function healthChecks(models) {
   db.state.missing = false;
 
   db.state.down = true;
-  isRelayError('health when the database is not answering: unavailable', await get(ADMIN, '?deep=1'), 'unavailable', 503, 'api_error');
+  isTrouble('health when the database is not answering: a passing 503, no relay code', await get(ADMIN, '?deep=1'), 503);
   db.state.down = false;
   db.state.used = {};
   db.state.limit = 300;
@@ -726,23 +797,47 @@ async function withoutKey() {
   await startRelay({ ANTHROPIC_API_KEY: '   ' });
   const blank = await call('/health', { method: 'GET', who: ADMIN });
   check('a key that is only spaces counts as no key', blank.json?.hasKey === false);
+
+  section('a key saved with a stray character in it');
+  for (const [how, bad] of [['a line break in the middle', `${API_KEY.slice(0, 10)}\n${API_KEY.slice(10)}`], ['curly quotes around it', `“${API_KEY}”`], ['an invisible character', `${API_KEY}\u200b`], ['a space in the middle', `${API_KEY.slice(0, 10)} ${API_KEY.slice(10)}`]]) {
+    await startRelay({ ANTHROPIC_API_KEY: bad });
+    m = mark();
+    const h = await call('/health?deep=1', { method: 'GET', who: ADMIN });
+    check(`${how}: the full check says the key does not work (not "try later")`, h.status === 200 && h.json?.hasKey === true && h.json?.keyWorks === false, h.json);
+    const quick = await call('/health', { method: 'GET', who: MEMBER });
+    check(`${how}: a member's quick check still does not test the key`, quick.json?.keyWorks === null, quick.json);
+    const r = await call('/v1/messages', { body: ask() });
+    isRelayError(`${how}: chat says key_rejected`, r, 'key_rejected', 502, 'api_error');
+    isRelayError(`${how}: someone not on the team is still only told that`, await call('/v1/messages', { who: STRANGER, body: ask() }), 'not_on_team', 403, 'permission_error');
+    check(`${how}: nothing is counted against anyone, nothing reaches Anthropic`, dbCalls(m, 'ai_begin').length === 0 && sentOn(m).length === 0, { begin: dbCalls(m, 'ai_begin').length, anthropic: sentOn(m).length });
+  }
+  const viaSdk2 = await sdkError(() => sdk().beta.messages.stream(ask()).finalMessage());
+  check('the SDK reports the unusable key as key_rejected, once', viaSdk2 instanceof Anthropic.APIError && viaSdk2.status === 502 && viaSdk2.error?.relay === 'key_rejected', String(viaSdk2));
 }
 
 async function unreachable() {
   section('when a service cannot be reached at all');
   await startRelay();
   await anthropic.close();
+  let m = mark();
+  const usedBefore = db.state.used['member@example.test'] ?? 0;
   const r = await call('/v1/messages', { body: ask() });
-  isRelayError('Anthropic cannot be reached: unavailable', r, 'unavailable', 503, 'api_error');
+  isTrouble('Anthropic cannot be reached: a passing 503, no relay code', r, 503);
+  await until(() => dbCalls(m, 'ai_finish').length >= 1);
+  check('the request is taken back, so it does not use up the person\'s allowance', (db.state.used['member@example.test'] ?? 0) === usedBefore && dbCalls(m, 'ai_finish').length === 1 && dbCalls(m, 'ai_finish')[0].ticketOk && dbCalls(m, 'ai_finish')[0].args.p_answered === false, { before: usedBefore, after: db.state.used['member@example.test'], finishes: dbCalls(m, 'ai_finish').map((f) => f.args) });
+  m = mark();
+  const gone = await sdkError(() => sdk(MEMBER, { maxRetries: 2 }).beta.messages.stream(ask()).finalMessage());
+  await until(() => dbCalls(m, 'ai_finish').length >= 3);
+  check('the SDK tries again by itself (three tries), and none of the tries is held against the person', gone instanceof Anthropic.InternalServerError && dbCalls(m, 'ai_begin').length === 3 && (db.state.used['member@example.test'] ?? 0) === usedBefore, `${String(gone)}, ${dbCalls(m, 'ai_begin').length} tries, used ${db.state.used['member@example.test']}`);
   const h = await call('/health?deep=1', { method: 'GET', who: ADMIN });
   check('health when Anthropic cannot be reached: key shows as not tested', h.status === 200 && h.json?.hasKey === true && h.json?.keyWorks === null, h.json);
   anthropic = await startMockAnthropic(ANTHROPIC_PORT, { apiKey: API_KEY });
   everythingAnthropicSaw.push(anthropic.received);
 
   await db.close();
-  const m = mark();
-  isRelayError('the database cannot be reached: unavailable', await call('/v1/messages', { body: ask() }), 'unavailable', 503, 'api_error');
-  isRelayError('health when the database cannot be reached: unavailable', await call('/health', { method: 'GET', who: ADMIN }), 'unavailable', 503, 'api_error');
+  m = mark();
+  isTrouble('the database cannot be reached: a passing 503, no relay code', await call('/v1/messages', { body: ask() }), 503);
+  isTrouble('health when the database cannot be reached: a passing 503, no relay code', await call('/health', { method: 'GET', who: ADMIN }), 503);
   check('nothing was sent to Anthropic meanwhile', sentOn(m).length === 0);
   db = await startMockDatabase(DB_PORT, { publishableKey: PUBLISHABLE });
   everythingTheDatabaseSaw.push(db.calls);
@@ -801,6 +896,21 @@ async function realDatabase() {
   await sleep(600);
   check('real database: refused requests were not counted', (await one(`select coalesce(sum(requests), 0) || '/' || coalesce(sum(finished), 0) from public.ai_usage;`)) === '4/4', await one(`select coalesce(sum(requests), 0) || '/' || coalesce(sum(finished), 0) from public.ai_usage;`));
 
+  // A fallback-served answer: both passes are recorded, against the model asked for.
+  await one(`update public.ai_settings set daily_limit = 300; delete from public.ai_usage;`);
+  const handed = await call('/v1/messages', { who: LIMITED, body: ask('fallback', { stream: true }) });
+  await sleep(600);
+  const row = `select requests || '/' || finished || '/' || input_tokens || '/' || output_tokens || '/' || cache_read_tokens || '/' || cache_write_tokens || '/' || model from public.ai_usage where email = 'limit@example.test'`;
+  check('real database: an answer another model took over records both passes', handed.status === 200 && (await one(row)) === '1/1/1800/2800/40000/40000/claude-opus-5-5', await one(row));
+  // A member calling ai_finish directly, with a ticket they made up, changes nothing.
+  const direct = async (args) => (await fetch(`http://localhost:${DB_PORT}/rest/v1/rpc/ai_finish`, { method: 'POST', headers: { authorization: `Bearer ${LIMITED}`, apikey: PUBLISHABLE, 'content-type': 'application/json' }, body: JSON.stringify(args) })).status;
+  const statuses = [
+    await direct({ p_ticket: '6f1c2a8e-3b7d-4c55-9a10-2e4f6b8d0c11', p_input_tokens: 999999, p_output_tokens: 99999, p_cache_read_tokens: 0, p_cache_write_tokens: 0 }),
+    await direct({ p_ticket: '6f1c2a8e-3b7d-4c55-9a10-2e4f6b8d0c12', p_answered: false }),
+  ];
+  check('real database: a member reporting with a made-up ticket changes nothing', statuses.every((st) => st === 204) && (await one(row)) === '1/1/1800/2800/40000/40000/claude-opus-5-5', { statuses, row: await one(row) });
+  check('real database: no tickets are left waiting once answers are done', (await one(`select count(*) from public.ai_tickets;`)) === '0');
+
   // Fifty at once through the relay, against a limit of 20 for one person.
   await one(`update public.ai_settings set daily_limit = 20; delete from public.ai_usage;`);
   const m = { a: anthropic.received.length };
@@ -851,6 +961,7 @@ async function fromABrowser() {
     page.on('console', (msg) => msg.type() === 'error' && problems.push(`console: ${msg.text()}`));
     page.on('requestfailed', (req) => problems.push(`failed: ${req.method()} ${req.url()}`));
     await page.goto(`http://localhost:${PAGE_PORT}/`);
+    db.state.used = {};
     db.state.limit = 2;
     db.state.used['limit@example.test'] = 2;
     const out = await page.evaluate(async ({ relay, member, limited, admin, apikey }) => {

@@ -12,6 +12,7 @@
 // for example "[[e429]]" or "[[slow]]".
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
@@ -41,6 +42,30 @@ export const USAGE = {
   slow: { start: { input_tokens: 4321, cache_creation_input_tokens: 11, cache_read_input_tokens: 22, output_tokens: 2 }, end: { output_tokens: 400 } },
   whole: { input_tokens: 77, cache_creation_input_tokens: 5, cache_read_input_tokens: 600, output_tokens: 19 },
   split: { start: { input_tokens: 15, cache_creation_input_tokens: 16, cache_read_input_tokens: 17, output_tokens: 1 }, end: { input_tokens: 15, cache_creation_input_tokens: 16, cache_read_input_tokens: 17, output_tokens: 18 } },
+  // Opus declines part-way and another model finishes the answer. The top-level numbers cover only
+  // the pass that produced the message; "iterations" lists both passes, and both are billed.
+  fallback: {
+    start: { input_tokens: 900, cache_creation_input_tokens: 0, cache_read_input_tokens: 40000, output_tokens: 1 },
+    end: {
+      input_tokens: 900, cache_creation_input_tokens: 40000, cache_read_input_tokens: 0, output_tokens: 300,
+      iterations: [
+        { type: 'message', model: 'claude-opus-5-5', input_tokens: 900, cache_read_input_tokens: 40000, cache_creation_input_tokens: 0, cache_creation: null, output_tokens: 2500 },
+        { type: 'fallback_message', model: 'claude-opus-4-8', input_tokens: 900, cache_read_input_tokens: 0, cache_creation_input_tokens: 40000, cache_creation: null, output_tokens: 300 },
+      ],
+    },
+    total: { input_tokens: 1800, output_tokens: 2800, cache_read_input_tokens: 40000, cache_creation_input_tokens: 40000 },
+  },
+  // A long conversation summarised by the API before it answered: the summary pass is only in "iterations".
+  compact: {
+    whole: {
+      input_tokens: 5000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 700,
+      iterations: [
+        { type: 'compaction', input_tokens: 180000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, cache_creation: null, output_tokens: 3500 },
+        { type: 'message', model: 'claude-opus-5-5', input_tokens: 5000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, cache_creation: null, output_tokens: 700 },
+      ],
+    },
+    total: { input_tokens: 185000, output_tokens: 4200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+  },
 };
 
 const usageBlock = (u) => ({
@@ -53,7 +78,7 @@ const usageBlock = (u) => ({
   server_tool_use: null,
   service_tier: 'standard',
   inference_geo: 'not_available',
-  iterations: null,
+  iterations: u.iterations ?? null,
   fallback_credit: null,
   speed: null,
 });
@@ -150,6 +175,17 @@ export function startMockAnthropic(port, { apiKey }) {
     }
     const model = body?.model ?? 'claude-opus-5-5';
 
+    if (!body?.stream && marker === 'compact') {
+      await sleep(60);
+      return sendJson(200, {
+        ...messageShell(model, USAGE.compact.whole),
+        content: [
+          { type: 'compaction', content: 'Summary of the conversation so far.', encrypted_content: 'EqMockCompaction==', signature: 'EqMockSig==' },
+          { type: 'text', text: 'Three RFIs are open on the Library job.', citations: null },
+        ],
+        stop_reason: 'end_turn',
+      });
+    }
     if (!body?.stream) {
       await sleep(60);
       return sendJson(200, {
@@ -205,6 +241,16 @@ export function startMockAnthropic(port, { apiKey }) {
       data({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null, stop_details: null, container: null }, usage: { server_tool_use: null, iterations: null, ...USAGE.hello.end }, context_management: null });
       data({ type: 'message_stop' });
       return end();
+    }
+
+    if (marker === 'fallback') {
+      // A mid-answer decline: the partial text stays, a "fallback" block marks the switch, and the other model carries on.
+      event('message_start', { type: 'message_start', message: messageShell(model, USAGE.fallback.start) });
+      await textBlock(0, ['Here is how ', 'to '], 40);
+      event('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'fallback', from: { model }, to: { model: 'claude-opus-4-8' }, trigger: { type: 'refusal', category: 'cyber' } } });
+      event('content_block_stop', { type: 'content_block_stop', index: 1 });
+      await textBlock(2, ['The RFI log ', 'is on the Library job.'], 40);
+      return finishWith('end_turn', USAGE.fallback.end);
     }
 
     if (marker === 'tool') {
@@ -274,7 +320,7 @@ const missingFunction = (fn) => ({ status: 404, body: { code: 'PGRST202', detail
 /** A scripted database: admin@, member@ and limit@ are on the team; anyone else is not. */
 export function startMockDatabase(port, { publishableKey }) {
   const calls = [];
-  const state = { missing: false, down: false, limit: 300, used: {}, finishDelay: 0, finishFails: false };
+  const state = { missing: false, down: false, limit: 300, used: {}, finishDelay: 0, finishFails: false, tickets: new Map() };
   const roles = { 'admin@example.test': 'admin', 'member@example.test': 'member', 'limit@example.test': 'member' };
 
   const server = http.createServer(async (req, res) => {
@@ -308,9 +354,20 @@ export function startMockDatabase(port, { publishableKey }) {
       if (!role) return reply(200, { allowed: false, reason: 'not_member', limit: 0, used: 0, admin: false });
       if (used >= state.limit) return reply(200, { allowed: false, reason: 'limit', limit: state.limit, used, admin: role === 'admin' });
       state.used[email] = used + 1;
-      return reply(200, { allowed: true, reason: 'ok', limit: state.limit, used: used + 1, admin: role === 'admin' });
+      const ticket = randomUUID();
+      state.tickets.set(ticket, { email, model: args?.p_model });
+      call.ticket = ticket;
+      return reply(200, { allowed: true, reason: 'ok', limit: state.limit, used: used + 1, admin: role === 'admin', ticket });
     }
     // ai_finish returns nothing. A test can make it slow to prove nobody waits for it.
+    // As in the database, a ticket works once and only for the person it was given to.
+    const held = state.tickets.get(args?.p_ticket);
+    call.ticketOk = Boolean(held && held.email === email);
+    call.model = held?.model ?? null;
+    if (call.ticketOk) {
+      state.tickets.delete(args.p_ticket);
+      if (args.p_answered === false) state.used[email] = Math.max(0, (state.used[email] ?? 0) - 1);
+    }
     if (state.finishDelay) await sleep(state.finishDelay);
     if (state.finishFails) return reply(500, { code: 'XX000', message: 'could not record' });
     return reply(204);
@@ -338,13 +395,13 @@ function psql(db, sql, vars) {
 
 const PG_CALLS = {
   ai_begin: `select public.ai_begin(p_model => :'args'::jsonb ->> 'p_model');`,
-  ai_finish: `select public.ai_finish(p_model => :'args'::jsonb ->> 'p_model', p_input_tokens => (:'args'::jsonb ->> 'p_input_tokens')::bigint, p_output_tokens => (:'args'::jsonb ->> 'p_output_tokens')::bigint, p_cache_read_tokens => (:'args'::jsonb ->> 'p_cache_read_tokens')::bigint, p_cache_write_tokens => (:'args'::jsonb ->> 'p_cache_write_tokens')::bigint);`,
+  ai_finish: `select public.ai_finish(p_ticket => (:'args'::jsonb ->> 'p_ticket')::uuid, p_input_tokens => coalesce((:'args'::jsonb ->> 'p_input_tokens')::bigint, 0), p_output_tokens => coalesce((:'args'::jsonb ->> 'p_output_tokens')::bigint, 0), p_cache_read_tokens => coalesce((:'args'::jsonb ->> 'p_cache_read_tokens')::bigint, 0), p_cache_write_tokens => coalesce((:'args'::jsonb ->> 'p_cache_write_tokens')::bigint, 0), p_answered => coalesce((:'args'::jsonb ->> 'p_answered')::boolean, true));`,
   ai_status: `select public.ai_status();`,
   is_member: `select public.is_member();`,
   is_admin: `select public.is_admin();`,
 };
 // The named parameters each function really has; a call with any other name fails, as it would through Supabase.
-const PG_PARAMS = { ai_begin: ['p_model'], ai_finish: ['p_model', 'p_input_tokens', 'p_output_tokens', 'p_cache_read_tokens', 'p_cache_write_tokens'], ai_status: [], is_member: [], is_admin: [] };
+const PG_PARAMS = { ai_begin: ['p_model'], ai_finish: ['p_ticket', 'p_input_tokens', 'p_output_tokens', 'p_cache_read_tokens', 'p_cache_write_tokens', 'p_answered'], ai_status: [], is_member: [], is_admin: [] };
 
 /** Serves /rest/v1/rpc/<function> by running the real function in Postgres as the signed-in person. */
 export function startPgDatabase(port, db, { publishableKey }) {

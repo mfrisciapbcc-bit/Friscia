@@ -18,6 +18,8 @@ import { Spinner } from '../Auth';
 /** Remembers that this browser has checked before, so later visits check on their own. */
 const CHECKED_KEY = 'groundwork:assistant:checked';
 const USAGE_DAYS = 30;
+/** States in which setting up is finished, so the set-up steps can be folded away. */
+const SET_UP: AssistantState[] = ['working', 'paused'];
 const MAX_DAILY_LIMIT = 10_000;
 
 type Tone = 'ok' | 'todo' | 'problem' | 'idle';
@@ -38,6 +40,15 @@ const STATUS: Record<AssistantState, StatusText> = {
     tone: 'ok',
     title: 'The assistant is connected and working.',
     next: 'Everyone on the team can use it. There is nothing more to do here.',
+  },
+  paused: {
+    tone: 'todo',
+    title: 'The assistant is connected, but paused.',
+    next: (
+      <>
+        The daily limit is set to 0, so nobody can use it. To turn it back on, raise <Q>Daily limit per person</Q> below and press <Q>Save</Q>.
+      </>
+    ),
   },
   not_added: {
     tone: 'todo',
@@ -90,7 +101,7 @@ const STATUS: Record<AssistantState, StatusText> = {
     title: 'Anthropic is not accepting the AI key.',
     next: (
       <>
-        It may have been pasted with a piece missing, deleted, or switched off. Create a new key at console.anthropic.com (step 2) and save it over the old <Q>ANTHROPIC_API_KEY</Q> secret (step 5), then check again.
+        It may have been pasted with a piece missing or with a stray space or quotation mark, or it was deleted or switched off. Create a new key at console.anthropic.com (step 2) and save it over the old <Q>ANTHROPIC_API_KEY</Q> secret (step 5), then check again.
       </>
     ),
     steps: [2, 5],
@@ -144,6 +155,14 @@ function readChecked(): string {
     return localStorage.getItem(CHECKED_KEY) ?? '';
   } catch {
     return '';
+  }
+}
+
+function remember(state: AssistantState) {
+  try {
+    localStorage.setItem(CHECKED_KEY, state);
+  } catch {
+    // storage is full or switched off: the next visit simply will not check by itself
   }
 }
 
@@ -269,7 +288,7 @@ function saveProblem(e: unknown): string {
   return 'The settings could not be saved. Check your connection and try again.';
 }
 
-function SettingsForm({ blocked }: { blocked: boolean }) {
+function SettingsForm({ blocked, onSaved }: { blocked: boolean; onSaved: (next: AiSettings) => void }) {
   const [saved, setSaved] = useState<AiSettings | null>(null);
   const [model, setModel] = useState(DEFAULT_AI_SETTINGS.model);
   const [limit, setLimit] = useState(String(DEFAULT_AI_SETTINGS.dailyLimit));
@@ -303,6 +322,7 @@ function SettingsForm({ blocked }: { blocked: boolean }) {
       const next = { model, dailyLimit: limitNumber };
       await saveAiSettings(next);
       setSaved(next);
+      onSaved(next);
       setNote({ ok: true, text: 'Saved. It applies to the next question anyone asks.' });
     } catch (x) {
       setNote({ ok: false, text: saveProblem(x) });
@@ -472,7 +492,7 @@ export function AssistantPanel({ nameOf }: { nameOf: (email: string) => string |
   const [state, setState] = useState<AssistantState | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkedAt, setCheckedAt] = useState('');
-  const [guideOpen, setGuideOpen] = useState(() => readChecked() !== 'working');
+  const [guideOpen, setGuideOpen] = useState(() => !SET_UP.includes(readChecked() as AssistantState));
   const [usage, setUsage] = useState<AiUsageRow[] | null>(null);
   const [usageProblem, setUsageProblem] = useState<'' | 'no_database' | 'failed'>('');
   const running = useRef(false);
@@ -496,18 +516,25 @@ export function AssistantPanel({ nameOf }: { nameOf: (email: string) => string |
       const result = await checkAssistant().catch(() => ({ state: 'unreachable' as const, health: null }));
       setState(result.state);
       setCheckedAt(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
-      setGuideOpen(result.state !== 'working');
-      try {
-        localStorage.setItem(CHECKED_KEY, result.state);
-      } catch {
-        // storage is full or switched off: the next visit simply will not check by itself
-      }
+      setGuideOpen(!SET_UP.includes(result.state));
+      remember(result.state);
       await loadUsage();
     } finally {
       running.current = false;
       setChecking(false);
     }
   }, [loadUsage]);
+
+  // Pausing (a limit of 0) or un-pausing shows in the status straight away, without checking again.
+  const settingsSaved = useCallback(
+    (next: AiSettings) => {
+      if (state !== 'working' && state !== 'paused') return;
+      const now: AssistantState = next.dailyLimit === 0 ? 'paused' : 'working';
+      setState(now);
+      remember(now);
+    },
+    [state],
+  );
 
   useEffect(() => {
     // Once someone has checked from this browser, later visits check by themselves.
@@ -569,7 +596,7 @@ export function AssistantPanel({ nameOf }: { nameOf: (email: string) => string |
 
       <section className="mt-5 border-t border-line pt-4" aria-label="Assistant settings">
         <SubHead>Model and daily limit</SubHead>
-        <SettingsForm blocked={databaseMissing} />
+        <SettingsForm blocked={databaseMissing} onSaved={settingsSaved} />
       </section>
 
       <section className="mt-5 border-t border-line pt-4" aria-label="Assistant usage">

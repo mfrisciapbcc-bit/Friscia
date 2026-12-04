@@ -213,6 +213,11 @@ async function shot(page, name) {
     text = await runCheck(admin, { status: 200, body: healthy({ keyWorks: null }) }, 'key_untested');
     check('key saved but Anthropic could not be asked: says to try again shortly', /could not be tested just now/.test(text) && /check again/.test(text), text);
 
+    text = await runCheck(admin, { status: 200, body: healthy({ limit: 0 }) }, 'paused');
+    check('connected but the daily limit is 0: says it is paused, and how to turn it back on', /connected, but paused/.test(text) && /daily limit is set to 0/.test(text) && /Daily limit per person/.test(text) && !/nothing more to do/.test(text), text);
+    check('the set-up steps fold away while paused (setting up is done)', !(await guideOpen(admin.page)) && (await markedSteps(admin.page)).length === 0);
+    await shot(admin.page, 'desktop-light-5-paused');
+
     text = await runCheck(admin, { status: 200, body: healthy({ models: ['claude-opus-4-1'] }) }, 'out_of_date');
     check('an older copy of the function: says to paste the code again', /needs updating/.test(text) && /deploy it again/.test(text) && JSON.stringify(await markedSteps(admin.page)) === '[3]', text);
 
@@ -222,7 +227,7 @@ async function shot(page, name) {
     text = await runCheck(admin, { status: 200, body: healthy({ admin: false, keyWorks: null }) }, 'not_admin');
     check('no longer an admin: says so', /Only admins can check/.test(text), text);
 
-    text = await runCheck(admin, { status: 503, body: { type: 'error', error: { type: 'api_error', message: 'The assistant could not reach the team database. Try again in a minute.' }, relay: 'unavailable' } }, 'unreachable');
+    text = await runCheck(admin, { status: 503, body: { type: 'error', error: { type: 'api_error', message: 'The assistant could not reach the team database. Try again in a minute.' } } }, 'unreachable');
     check('the function answers but cannot do its job (503): could not reach it', /Could not reach the assistant/.test(text), text);
 
     await admin.page.evaluate(() => localStorage.setItem('fake-supabase-offline', '1'));
@@ -231,7 +236,7 @@ async function shot(page, name) {
     await admin.page.evaluate(() => localStorage.removeItem('fake-supabase-offline'));
     check('the steps stay open while it is not working', await guideOpen(admin.page));
     const codeSpeak = everyStatusSeen.filter((t) => /\b(40[134]|50[023])\b|undefined|\bnull\b|\bError\b|TypeError|fetch|JSON|relay|CORS/i.test(t));
-    check('no state shows a raw error, a status code or code-speak', everyStatusSeen.length === 12 && codeSpeak.length === 0, codeSpeak);
+    check('no state shows a raw error, a status code or code-speak', everyStatusSeen.length === 13 && codeSpeak.length === 0, codeSpeak);
     check('every state ends with what to do next, as a sentence', everyStatusSeen.every((t) => /\. [A-Z].*\. Checked at/.test(t)), everyStatusSeen.filter((t) => !/\. [A-Z].*\. Checked at/.test(t)));
 
     admin.answer = { status: 200, body: healthy(), delay: 500 };
@@ -278,6 +283,8 @@ async function shot(page, name) {
     await p.getByText('Saved. It applies to the next question anyone asks.').waitFor();
     db = await readDb(admin.page);
     check('a limit of 0 (paused) can be saved', db.ai_settings.model === 'claude-sonnet-5-5' && db.ai_settings.daily_limit === 0, db.ai_settings);
+    await panel(admin.page).locator('[data-assistant-state="paused"]').waitFor({ timeout: 3000 });
+    check('the status says it is paused straight away, without checking again', /connected, but paused/.test(await statusBox(admin.page).innerText()));
 
     await editDb(admin.page, (dbx) => {
       dbx.ai_missing = true;
@@ -291,6 +298,8 @@ async function shot(page, name) {
     });
     await save.click();
     await p.getByText('Saved. It applies to the next question anyone asks.').waitFor();
+    await panel(admin.page).locator('[data-assistant-state="working"]').waitFor({ timeout: 3000 });
+    check('and working again as soon as the limit is raised', /connected and working/.test(await statusBox(admin.page).innerText()));
 
     /* ---------------------------------------------------------------- usage */
     section('usage');
@@ -380,6 +389,8 @@ async function shot(page, name) {
         await shot(dark.page, `${name}-1-not-checked`);
         await runCheck(dark, { status: 200, body: healthy({ keyWorks: false }) }, 'key_rejected');
         await shot(dark.page, `${name}-2-key-rejected`);
+        await runCheck(dark, { status: 200, body: healthy({ limit: 0 }) }, 'paused');
+        await shot(dark.page, `${name}-2b-paused`);
         await runCheck(dark, { status: 200, body: healthy() }, 'working');
         await shot(dark.page, `${name}-3-working-with-usage`);
       }
