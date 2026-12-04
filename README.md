@@ -16,13 +16,16 @@ A construction project management web app for general contractors, modeled on th
 | | Submittals | Spec section, type, revision, review status, responsible sub, lead time, required-on-site date and a calculated **order-by** date |
 | | Meetings | OAC, coordination and safety meetings with attendees and an agenda / action-item table |
 | | Schedule | Activities with % complete shown as a Gantt chart with a today line, late bars in red, and a 3-week look-ahead |
-| | Drawings | Drawing log by sheet with revisions, issue sets and superseded sheets |
+| | Drawings | Drawing log by sheet with revisions, issue sets and superseded sheets. Click a sheet to open the PDF: zoom, pan, previous/next sheet, and markups (pen, highlighter, line, arrow, box, ellipse, revision cloud, text and numbered comment pins) that everyone on the team sees. Upload a whole set at once; sheet numbers are read from the file names and title blocks for you to check |
 | Field | Daily log | Weather, weather delays, manpower by company (workers and man-hours), work performed, deliveries, visitors and inspections, safety, delays |
 | | Punch list | Items by location and responsible trade, from Open through Ready for Review to Closed |
 | | Observations | Safety, quality and housekeeping observations |
-| Financials | Budget | Original budget by cost code, rolled up with approved and pending change orders, commitments and projected cost, plus projected margin |
+| | Photos | Pre-construction, progress and final photos, grouped by day, with area and caption. Phone camera upload; pictures are shrunk before upload and dated from the camera |
+| Financials | Budget | Original budget by PBCC cost code, rolled up with approved and pending change orders, commitments, amount invoiced, % complete (typed, or invoiced ÷ revised budget) and projected cost, plus projected margin |
 | | Commitments | Subcontracts and POs: original value, approved sub change orders, revised value, % billed, retainage held |
 | | Change orders | Prime and commitment change orders with line items, markup, schedule impact, and links to RFIs and subcontracts |
+
+An **assistant** (team mode, optional) answers questions about any project in plain English and makes changes when asked, showing each change for approval first. It cannot delete anything. Setup is in [DEPLOY.md](DEPLOY.md#turn-on-the-assistant).
 
 Every tool also has:
 
@@ -72,7 +75,6 @@ Phase 2 makes it multi-user, which a real team needs:
 1. **Per-project permissions and outside users**: give subs and architects access to just their RFIs and submittals
 2. **Email notifications**: when the ball moves into someone's court, and daily digests of overdue items
 3. **PDF output**: RFI and submittal transmittals, meeting minutes, daily reports and change order packages on your letterhead
-4. **Drawings viewer**: sheet PDFs with markups and RFI pins
-5. **Photos**: tagged by location and linked to daily logs, punch items and observations
-6. **Pay applications**: AIA G702/G703 from the commitments' schedules of values
-7. **Integrations**: Dropbox or SharePoint document sync, and Outlook for distribution
+4. **Links from drawings and photos**: RFI pins on sheets, and photos linked to daily logs, punch items and observations
+5. **Pay applications**: AIA G702/G703 from the commitments' schedules of values
+6. **Integrations**: Dropbox or SharePoint document sync, and Outlook for distribution

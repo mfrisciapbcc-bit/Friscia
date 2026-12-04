@@ -160,12 +160,12 @@ On the same panel you can then choose which AI model the assistant uses and how 
 
 Both free plans cover a small team (the assistant, if you turn it on, is paid for separately by use: see "Turn on the assistant" above):
 
-- **Supabase Free**: 500 MB of data (a very large number of RFIs and logs) and 1 GB of attachments. A free project **pauses after about a week with no activity**. You'll get an email, and one click in Supabase restores it. If you outgrow it or don't want pauses, **Pro is $25/month**.
+- **Supabase Free**: 500 MB of data (a very large number of RFIs and logs) and 1 GB of files (attachments, photos and drawing PDFs). Photos are shrunk to about 0.5 to 1 MB each before upload, so that is roughly 1,000 photos plus a few drawing sets; the Pro plan's 100 GB is far more than a team needs. A free project **pauses after about a week with no activity**. You'll get an email, and one click in Supabase restores it. If you outgrow it or don't want pauses, **Pro is $25/month**.
 - **Netlify Free**: plenty for an internal tool, and commercial use is allowed.
 
 ## Good to know
 
-- **Backups**: Supabase's free plan doesn't include backups you can restore yourself. Download a copy now and then from **Settings** → **Export backup** (Pro includes daily backups).
+- **Backups**: Supabase's free plan doesn't include backups you can restore yourself. Download a copy now and then from **Settings** → **Export backup** (Pro includes daily backups). The backup holds your project data and points to your files; the files themselves (attachments, photos, drawing PDFs) stay in Supabase storage. Deleting a project keeps its files there, so restoring a backup brings everything back.
 - **Who can see what**: everyone on the Team list sees every project. Per-project permissions and outside access for subs and architects are on the roadmap.
 - **Emails aren't verified**: with "Confirm email" off, the app takes people's word for the email they sign up with. That's fine inside a team that trusts each other, but it means the invite link is the only lock on the door. Keep it inside the company.
 - **Live updates**: when a teammate changes something, it shows up on your screen within a second or two, with no refresh needed.
