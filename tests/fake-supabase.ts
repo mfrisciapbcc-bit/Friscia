@@ -19,6 +19,25 @@ interface Db {
   invite?: { code: string | null; set_at: string; set_by: string | null } | null;
   tables: Record<string, Row[]>;
   files: Record<string, { type: string; text: string }>;
+  /** The assistant's settings row: mirrors public.ai_settings. Absent means the seeded row (no model chosen, 300 a day). */
+  ai_settings?: { model: string | null; daily_limit: number };
+  /** The assistant's usage counts: mirrors public.ai_usage and its functions. */
+  ai_usage?: AiUsage[];
+  /** Requests under way: mirrors public.ai_tickets (ai_begin hands one out, ai_finish uses it up). */
+  ai_tickets?: { ticket: string; day: string; email: string; model: string }[];
+  /** A test sets this to stand in for a database where the assistant section of schema.sql has not been run. */
+  ai_missing?: boolean;
+}
+interface AiUsage {
+  day: string;
+  email: string;
+  model: string;
+  requests: number;
+  finished: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
 }
 
 const DB_KEY = 'fake-supabase-db';
@@ -77,6 +96,15 @@ const NEEDS_ADMIN = 'The team needs at least one admin. Make someone else an adm
 const guardError = (message: string) => ({ data: null, error: { message, code: '23514' } });
 const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
+// Mirrors the assistant section of schema.sql: the day starts at midnight Chicago time (public.ai_day).
+const aiDay = (at = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
+const AI_MODEL_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+// Mirrors public.ai_model(): the models the assistant may run on; anything else is "other".
+const aiModelOf = (v: unknown) => (['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'].includes(String(v)) ? String(v) : 'other');
+const aiSettings = (db: Db) => db.ai_settings ?? { model: null, daily_limit: 300 };
+const aiUsedToday = (db: Db, email: string) => (db.ai_usage ?? []).filter((u) => u.day === aiDay() && u.email === email).reduce((n, u) => n + u.requests, 0);
+const clamp = (v: unknown, max: number) => Math.max(0, Math.min(Math.floor(Number(v) || 0), max));
+
 class Query {
   private filters: ((r: Row) => boolean)[] = [];
   private op: 'select' | 'upsert' | 'update' | 'delete' = 'select';
@@ -85,8 +113,11 @@ class Query {
   private ignoreDuplicates = false;
   private rangeFrom = 0;
   private rangeTo = Infinity;
+  private single = false;
   constructor(private table: string) {}
-  select() { return this; }
+  select(_columns?: string) { return this; }
+  /** The first matching row, or null when there is none. */
+  maybeSingle() { this.single = true; return this; }
   order() { return this; }
   range(a: number, b: number) { this.rangeFrom = a; this.rangeTo = b; return this; }
   upsert(rows: Row | Row[], opts?: { ignoreDuplicates?: boolean }) { this.op = 'upsert'; this.rows = Array.isArray(rows) ? rows : [rows]; this.ignoreDuplicates = !!opts?.ignoreDuplicates; return this; }
@@ -95,10 +126,33 @@ class Query {
   in(col: string, vals: string[]) { this.filters.push((r) => vals.includes(String(r[col]))); return this; }
   eq(col: string, val: string) { this.filters.push((r) => String(r[col]) === val); return this; }
   then<T>(res: (v: { data: unknown; error: unknown }) => T, rej?: (e: unknown) => T) {
-    return delay(this.run()).then(res, rej);
+    const out = this.run();
+    const one = this.single && !out.error ? ok(Array.isArray(out.data) ? (out.data[0] ?? null) : (out.data ?? null)) : out;
+    return delay(one).then(res, rej);
   }
   private run(): { data: unknown; error: unknown } {
     const db = load();
+    if (this.table === 'ai_settings' && !db.ai_missing) {
+      // Members read the one settings row; only admins change it.
+      const current = aiSettings(db);
+      if (this.op === 'select') return ok(isMember() ? [{ id: 'main', ...current }].filter((r) => this.filters.every((f) => f(r as unknown as Row))) : []);
+      if (this.op === 'delete') return { data: null, error: { message: 'permission denied for table ai_settings', code: '42501' } };
+      if (!isAdmin()) return this.op === 'upsert' ? rls() : ok([]);
+      const next: Json = this.op === 'upsert' ? (this.rows[0] ?? {}) : this.patch;
+      const model = next.model === undefined ? current.model : (next.model as string | null);
+      const limit = next.daily_limit === undefined ? current.daily_limit : Number(next.daily_limit);
+      if (model !== null && !AI_MODEL_NAME.test(String(model))) return guardError('new row for relation "ai_settings" violates check constraint "ai_settings_model_check"');
+      if (!Number.isInteger(limit) || limit < 0 || limit > 10000) return guardError('new row for relation "ai_settings" violates check constraint "ai_settings_daily_limit_check"');
+      db.ai_settings = { model, daily_limit: limit };
+      save(db);
+      return ok(null);
+    }
+    if (this.table === 'ai_usage' && !db.ai_missing) {
+      // Read-only. Admins see every row, a member only their own; the functions are the only way to write.
+      if (this.op !== 'select') return { data: null, error: { message: 'permission denied for table ai_usage', code: '42501' } };
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      return ok((db.ai_usage ?? []).filter((u) => (isAdmin() || (isMember() && u.email === me)) && this.filters.every((f) => f(u as unknown as Row))));
+    }
     if (this.table === 'members') {
       const me = sessionEmail()?.toLowerCase() ?? '';
       // Admins see everyone; anyone else sees only their own entry.
@@ -161,7 +215,9 @@ class Query {
   }
 }
 
-function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> {
+function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown; status?: number }> {
+  // A test can set this to stand in for "no connection": the real client reports a failed request this way.
+  if (localStorage.getItem('fake-supabase-offline')) return delay({ data: null, error: { message: 'TypeError: Failed to fetch', code: '' }, status: 0 });
   const db = load();
   const records = db.tables.records!;
   const update = (id: string, fn: (d: Json) => Json) => {
@@ -227,9 +283,79 @@ function rpc(name: string, p: Json): Promise<{ data: unknown; error: unknown }> 
       save(db);
       return delay(ok(true));
     }
+    // The assistant's functions (schema.sql, "6b. Assistant"). Missing when a test says the update has not been run.
+    case 'ai_status': {
+      if (db.ai_missing) break;
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      if (!isMember()) return delay(ok({ member: false, admin: false, limit: 0, used: 0 }));
+      return delay(ok({ member: true, admin: isAdmin(), limit: aiSettings(db).daily_limit, used: aiUsedToday(db, me) }));
+    }
+    case 'ai_begin': {
+      if (db.ai_missing) break;
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      if (!isMember()) return delay(ok({ allowed: false, reason: 'not_member', limit: 0, used: 0, admin: false }));
+      const limit = aiSettings(db).daily_limit;
+      const used = aiUsedToday(db, me);
+      if (used >= limit) return delay(ok({ allowed: false, reason: 'limit', limit, used, admin: isAdmin() }));
+      const model = aiModelOf(p.p_model);
+      const usage = (db.ai_usage ??= []);
+      let row = usage.find((u) => u.day === aiDay() && u.email === me && u.model === model);
+      if (!row) usage.push((row = { day: aiDay(), email: me, model, requests: 0, finished: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }));
+      row.requests += 1;
+      const ticket = crypto.randomUUID();
+      (db.ai_tickets ??= []).push({ ticket, day: aiDay(), email: me, model });
+      save(db);
+      return delay(ok({ allowed: true, reason: 'ok', limit, used: used + 1, admin: isAdmin(), ticket }));
+    }
+    case 'ai_finish': {
+      if (db.ai_missing) break;
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      if (!isMember()) return delay(ok(null));
+      // A ticket works once, for the person it was given to; it says which row the numbers go to.
+      const at = (db.ai_tickets ?? []).findIndex((t) => t.ticket === p.p_ticket && t.email === me);
+      if (at < 0) return delay(ok(null));
+      const [held] = db.ai_tickets!.splice(at, 1);
+      const row = (db.ai_usage ?? []).find((u) => u.day === held.day && u.email === me && u.model === held.model);
+      if (row && p.p_answered === false) {
+        if (row.requests > row.finished) row.requests -= 1;
+      } else if (row) {
+        // Capped at what one request can use: 3,000,000 read in all, 96,000 written.
+        const input = clamp(p.p_input_tokens, 3_000_000);
+        const read = clamp(p.p_cache_read_tokens, 3_000_000 - input);
+        const write = clamp(p.p_cache_write_tokens, 3_000_000 - input - read);
+        row.finished = Math.min(row.finished + 1, row.requests);
+        row.input_tokens += input;
+        row.output_tokens += clamp(p.p_output_tokens, 96_000);
+        row.cache_read_tokens += read;
+        row.cache_write_tokens += write;
+      }
+      save(db);
+      return delay(ok(null));
+    }
+    case 'ai_usage_summary': {
+      if (db.ai_missing) break;
+      const me = sessionEmail()?.toLowerCase() ?? '';
+      const days = Math.max(1, Math.min(Number(p.p_days ?? 30) || 30, 366));
+      const since = aiDay(new Date(Date.now() - days * 86_400_000));
+      const totals = new Map<string, Json & { requests: number; requests_today: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number }>();
+      for (const u of db.ai_usage ?? []) {
+        if (!(isAdmin() || (isMember() && u.email === me)) || u.day <= since) continue;
+        const k = `${u.email}\n${u.model}`;
+        const t = totals.get(k) ?? { email: u.email, model: u.model, requests: 0, requests_today: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+        t.requests += u.requests;
+        if (u.day === aiDay()) t.requests_today += u.requests;
+        t.input_tokens += u.input_tokens;
+        t.output_tokens += u.output_tokens;
+        t.cache_read_tokens += u.cache_read_tokens;
+        t.cache_write_tokens += u.cache_write_tokens;
+        totals.set(k, t);
+      }
+      return delay(ok([...totals.values()].sort((a, b) => `${a.email}\n${a.model}`.localeCompare(`${b.email}\n${b.model}`))));
+    }
     default:
-      return delay({ data: null, error: { message: `Could not find the function public.${name}`, code: 'PGRST202' } });
+      break;
   }
+  return delay({ data: null, error: { message: `Could not find the function public.${name}`, code: 'PGRST202' } });
 }
 
 /* ---------- file storage (IndexedDB) ---------- */
