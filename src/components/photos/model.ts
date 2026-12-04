@@ -25,6 +25,8 @@ export interface Photo {
   bytes: number;
   /** Lower-case text that the search box looks through. */
   haystack: string;
+  /** Identifies the file the photo came from (see duplicates.ts); '' for photos added before this was kept. */
+  sourceKey: string;
 }
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
@@ -62,6 +64,7 @@ export function toPhoto(r: ToolRecord): Photo {
     height: num(r.height),
     bytes: (image?.size ?? 0) + (thumb?.size ?? 0),
     haystack: `${str(r.caption)}\n${str(r.area)}\n${str(r.notes)}\n${r.number}`.toLowerCase(),
+    sourceKey: str(r.sourceKey),
   };
   cache.set(r, photo);
   return photo;

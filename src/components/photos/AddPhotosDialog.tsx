@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Upload } from 'lucide-react';
+import { Copy, LoaderCircle, Upload } from 'lucide-react';
 import { PHOTO_PHASES, type PhotoPhase } from '../../lib/tools';
 import { fmtBytes, plural, todayISO } from '../../lib/format';
 import { Button, Modal, cx } from '../ui';
 import { PHASE_INFO } from './model';
 import type { BatchOptions } from './uploads';
+import type { Chosen } from './duplicates';
 
 interface Props {
   files: File[];
+  /** The chosen files sorted into new ones and ones already on the project; null while that is being worked out. */
+  batch: { fresh: Chosen[]; repeats: Chosen[] } | null;
   /** Files left out because they are not pictures. */
   skipped: number;
   projectId: string;
@@ -15,16 +18,23 @@ interface Props {
   /** Areas already used on this project, offered as suggestions. */
   areas: string[];
   onCancel: () => void;
-  onConfirm: (options: BatchOptions) => void;
+  onConfirm: (options: BatchOptions, chosen: Chosen[]) => void;
+}
+
+function names(list: Chosen[]): string {
+  const shown = list.slice(0, 3).map((c) => c.file.name || 'photo');
+  if (list.length <= 3) return shown.length === 1 ? shown[0]! : `${shown.slice(0, -1).join(', ')} and ${shown[shown.length - 1]}`;
+  return `${shown.join(', ')} and ${list.length - 3} more`;
 }
 
 /** The one question asked before a batch goes up: which phase, and optionally where and what. */
-export function AddPhotosDialog({ files, skipped, projectId, defaultPhase, areas, onCancel, onConfirm }: Props) {
+export function AddPhotosDialog({ files, batch, skipped, projectId, defaultPhase, areas, onCancel, onConfirm }: Props) {
   const [phase, setPhase] = useState<PhotoPhase>(defaultPhase);
   const [area, setArea] = useState('');
   const [caption, setCaption] = useState('');
   const [dateMode, setDateMode] = useState<'each' | 'one'>('each');
   const [date, setDate] = useState(todayISO());
+  const [addRepeats, setAddRepeats] = useState(false);
   const form = useRef<HTMLFormElement>(null);
 
   // Start on the phase choice, not on the close button.
@@ -32,26 +42,31 @@ export function AddPhotosDialog({ files, skipped, projectId, defaultPhase, areas
     form.current?.querySelector<HTMLInputElement>('input[name="photo-phase"]:checked')?.focus();
   }, []);
 
-  const n = files.length;
+  const checking = !batch;
+  const repeats = batch?.repeats ?? [];
+  const chosen = batch ? (addRepeats ? [...batch.fresh, ...repeats] : batch.fresh) : [];
+  // Until the files have been looked at, count everything chosen.
+  const n = batch ? batch.fresh.length + repeats.length : files.length;
+  const going = batch ? chosen.length : files.length;
   const bytes = files.reduce((s, f) => s + f.size, 0);
   const oneDateMissing = dateMode === 'one' && !date;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (oneDateMissing) return;
-    onConfirm({ projectId, phase, area: area.trim(), caption: caption.trim(), date: dateMode === 'one' ? date : null });
+    if (oneDateMissing || checking || !chosen.length) return;
+    onConfirm({ projectId, phase, area: area.trim(), caption: caption.trim(), date: dateMode === 'one' ? date : null }, chosen);
   };
 
   return (
     <Modal
       open
       onClose={onCancel}
-      title={`Add ${plural(n, 'photo')}`}
+      title={`Add ${plural(going || n, 'photo')}`}
       footer={
         <>
           <Button onClick={onCancel}>Cancel</Button>
-          <Button type="submit" form="add-photos-form" variant="primary" icon={<Upload size={16} />} disabled={oneDateMissing}>
-            Add {plural(n, 'photo')}
+          <Button type="submit" form="add-photos-form" variant="primary" icon={checking ? <LoaderCircle size={16} className="animate-spin" /> : <Upload size={16} />} disabled={oneDateMissing || checking || !going}>
+            {checking ? 'Checking…' : going ? `Add ${plural(going, 'photo')}` : 'Nothing new to add'}
           </Button>
         </>
       }
@@ -61,6 +76,26 @@ export function AddPhotosDialog({ files, skipped, projectId, defaultPhase, areas
           {plural(n, 'photo')} chosen ({fmtBytes(bytes)}). They are shrunk before they are stored, so they take far less room than this.
           {skipped > 0 && <span className="font-semibold text-ink"> {skipped === 1 ? '1 file was left out because it is not a picture.' : `${skipped} files were left out because they are not pictures.`}</span>}
         </p>
+
+        {repeats.length > 0 && (
+          <div className="flex gap-3 rounded-md border border-hivis/70 bg-hivis/15 px-3 py-2.5" role="status">
+            <Copy size={18} className="mt-0.5 shrink-0 text-ink-2" aria-hidden />
+            <div className="min-w-0 text-[14px]">
+              <p className="font-semibold text-ink">
+                {repeats.length === n
+                  ? n === 1
+                    ? 'This photo is already on this project.'
+                    : `All ${n} of these photos are already on this project.`
+                  : `${repeats.length} of these ${repeats.length === 1 ? 'is' : 'are'} already on this project, so ${repeats.length === 1 ? 'it is' : 'they are'} left out.`}
+              </p>
+              <p className="mt-0.5 break-words text-ink-2">{names(repeats)}</p>
+              <label className="mt-2 flex cursor-pointer items-center gap-2 font-medium text-ink">
+                <input type="checkbox" checked={addRepeats} onChange={(e) => setAddRepeats(e.target.checked)} className="size-4 shrink-0 accent-[var(--color-brand)]" />
+                Add {repeats.length === 1 ? 'it' : 'them'} again anyway
+              </label>
+            </div>
+          </div>
+        )}
 
         <fieldset>
           <legend className="label">Phase</legend>

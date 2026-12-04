@@ -42,10 +42,11 @@ function note(text) {
 }
 
 const errors = [];
+let current = '';
 function watch(page, who) {
-  page.on('pageerror', (e) => errors.push(`${who}: page error: ${e.message}`));
+  page.on('pageerror', (e) => errors.push(`${who} (${current}): page error: ${e.message}`));
   page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(`${who}: console error: ${m.text()}`);
+    if (m.type() === 'error') errors.push(`${who} (${current}): console error: ${m.text()}`);
   });
 }
 
@@ -67,6 +68,25 @@ function levers() {
       }
     };
   }
+  // Every object URL made and let go of, with the size of what it points at.
+  window.__liveUrls = new Map();
+  const make = URL.createObjectURL;
+  const free = URL.revokeObjectURL;
+  URL.createObjectURL = function (obj) {
+    const url = make.apply(this, arguments);
+    window.__liveUrls.set(url, obj && typeof obj.size === 'number' ? obj.size : 0);
+    return url;
+  };
+  URL.revokeObjectURL = function (url) {
+    window.__liveUrls.delete(url);
+    return free.apply(this, arguments);
+  };
+  // Team build: make the (fake) team database refuse every write while photos are in it.
+  const setItem = Storage.prototype.setItem;
+  Storage.prototype.setItem = function (k, v) {
+    if (window.__refuseDb && k === 'fake-supabase-db' && String(v).includes('"tool":"photos"')) throw new DOMException('Test: the database refused this change', 'QuotaExceededError');
+    return setItem.apply(this, arguments);
+  };
   const put = IDBObjectStore.prototype.put;
   IDBObjectStore.prototype.put = function (value, key) {
     const names = window.__failNames || [];
@@ -249,6 +269,26 @@ const storedFiles = (page) =>
     return n;
   });
 
+/** How many full-size pictures the page is holding in memory (object URLs alive for a stored full-size image). */
+const fullSizeHeld = (page) =>
+  page.evaluate(() => {
+    const raw = localStorage.getItem('groundwork:data:v1') || localStorage.getItem('fake-supabase-db') || '{}';
+    const db = JSON.parse(raw);
+    const photos = db.records && !Array.isArray(db.records) ? db.records.photos || [] : ((db.tables && db.tables.records) || []).filter((r) => r.tool === 'photos').map((r) => r.data);
+    const thumbs = new Set(photos.map((p) => p.thumb && p.thumb.size));
+    const images = new Set(photos.map((p) => p.image && p.image.size).filter((n) => n && !thumbs.has(n)));
+    let n = 0;
+    for (const size of window.__liveUrls.values()) if (images.has(size)) n++;
+    return n;
+  });
+
+/** Opens the select toolbar's "Move to" list and picks a phase. */
+async function moveTo(page, phase) {
+  const bar = page.getByRole('toolbar', { name: 'Selected photos' });
+  await bar.getByRole('button', { name: 'Move to' }).click();
+  await bar.getByRole('menuitem', { name: phase }).click();
+}
+
 async function shots(page, device, name) {
   if (!shotsDir) return;
   for (const scheme of ['light', 'dark']) {
@@ -260,6 +300,7 @@ async function shots(page, device, name) {
 }
 
 async function section(name, fn) {
+  current = name;
   try {
     await fn();
   } catch (e) {
@@ -559,6 +600,145 @@ async function section(name, fn) {
   });
 
   /* ------------------------------------------------------------------ */
+  await section('Repeats, damaged files and stray drops', async () => {
+    await goTab(page, 'pre-construction');
+    const pre = await tabCount(page, 'pre-construction');
+    const a = await jpeg(page, 'DUP_1.jpg', { taken: '2022:04:01 08:00:00', hue: 200 });
+    const b = await jpeg(page, 'DUP_2.jpg', { taken: '2022:04:01 08:05:00', hue: 240 });
+    await choose(page, [a], { area: 'North yard' });
+    check('A photo goes in once', (await tabCount(page, 'pre-construction')) === pre + 1);
+
+    const dlg = page.getByRole('dialog');
+    const submit = dlg.locator('button[form="add-photos-form"]');
+    await page.setInputFiles(INPUT, [a]);
+    await dlg.getByText('already on this project').first().waitFor({ timeout: 5000 });
+    check(
+      'Choosing a photo that is already on the project says so, and adds nothing by default',
+      /This photo is already on this project/.test(await dlg.textContent()) && /DUP_1\.jpg/.test(await dlg.textContent()) && (await submit.isDisabled()) && (await submit.textContent()).trim() === 'Nothing new to add',
+      (await submit.textContent()).trim(),
+    );
+    await shots(page, 'desktop', '03b-already-added');
+    await dlg.getByLabel('Add it again anyway').check();
+    check('It can still be added again on purpose', !(await submit.isDisabled()) && (await submit.textContent()).trim() === 'Add 1 photo');
+    await dlg.getByRole('button', { name: 'Cancel' }).click();
+
+    await page.setInputFiles(INPUT, [a, b]);
+    await dlg.getByText('already on this project').first().waitFor({ timeout: 5000 });
+    check('In a mixed batch the repeat is counted and only the new photo goes in', /1 of these is already on this project, so it is left out/.test(await dlg.textContent()) && (await submit.textContent()).trim() === 'Add 1 photo', (await submit.textContent()).trim());
+    await submit.click();
+    await idle(page);
+    check('Only the new one was added', (await tabCount(page, 'pre-construction')) === pre + 2 && (await toastSeen(page, 'Photo added')));
+
+    // Files dropped while the add dialog is open join it
+    await page.setInputFiles(INPUT, [await jpeg(page, 'JOIN_1.jpg', { taken: '2022:04:03 08:00:00' })]);
+    await dlg.waitFor();
+    await submit.filter({ hasText: 'Add 1 photo' }).waitFor();
+    const dropOn = (type) =>
+      page.evaluate(async (type) => {
+        if (!window.__strayFile) {
+          const c = document.createElement('canvas');
+          c.width = 300;
+          c.height = 200;
+          c.getContext('2d').fillRect(0, 0, 300, 200);
+          window.__strayFile = new File([await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.8))], 'stray.jpg', { type: 'image/jpeg' });
+        }
+        const dt = new DataTransfer();
+        dt.items.add(window.__strayFile);
+        const e = new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(e);
+        return e.defaultPrevented;
+      }, type);
+    const joinOver = await dropOn('dragover');
+    const joinDrop = await dropOn('drop');
+    await submit.filter({ hasText: 'Add 2 photos' }).waitFor({ timeout: 5000 }).catch(() => undefined);
+    check('Files dropped while the add dialog is open join the ones in it', joinOver && joinDrop && (await submit.textContent()).trim() === 'Add 2 photos' && (await dlg.count()) === 1, (await submit.textContent()).trim());
+    await dlg.getByRole('button', { name: 'Cancel' }).click();
+
+    // ...and are turned away, not opened by the browser, while a photo is open
+    const someId = (await tileIds(page))[0];
+    await openTile(page, someId);
+    const over = await dropOn('dragover');
+    const dropped = await dropOn('drop');
+    await page.waitForTimeout(300);
+    check('With a photo open, a dropped file is caught and ignored rather than opened by the browser', over && dropped && openParam(page) === someId && (await page.getByRole('dialog').count()) === 1 && !(await page.getByText('Drop photos to add them').count()));
+    await closeViewer(page);
+
+    // Damaged files
+    const filesBefore = await storedFiles(page);
+    const broken = { name: 'BROKEN.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(50000, 0x33)]) };
+    const garbage = { name: 'GARBAGE.png', mimeType: 'image/png', buffer: Buffer.alloc(3000, 0x41) };
+    const good = await jpeg(page, 'GOOD_1.jpg', { taken: '2022:04:02 08:00:00' });
+    const beforeDamaged = await tabCount(page, 'pre-construction');
+    await choose(page, [broken, garbage, good], { wait: false });
+    await page.waitForFunction(() => /2 photos could not be added/.test(document.querySelector('[aria-label="Photos being added"]')?.textContent || ''), null, { timeout: 30000 });
+    const panel = await page.locator(PANEL).textContent();
+    check('A damaged JPEG or PNG is reported as damaged instead of being stored', (panel.match(/appears to be damaged/g) || []).length === 2 && panel.includes('BROKEN.jpg') && panel.includes('GARBAGE.png'), panel);
+    check('The good photo in the same batch still goes in', (await tabCount(page, 'pre-construction')) === beforeDamaged + 1);
+    check('A damaged file offers no pointless "Try again"', (await page.getByRole('button', { name: 'Try BROKEN.jpg again' }).count()) === 0 && (await page.getByRole('button', { name: 'Try all again' }).count()) === 0);
+    await page.waitForTimeout(300);
+    check('Nothing of the damaged files is stored', (await storedFiles(page)) - filesBefore === 2, `${(await storedFiles(page)) - filesBefore} files stored`);
+    await shots(page, 'desktop', '06b-damaged');
+    await page.getByRole('button', { name: 'Leave them out' }).click();
+    await idle(page, 5000);
+    check('"Leave them out" clears the list', (await page.locator(PANEL).count()) === 0);
+  });
+
+  /* ------------------------------------------------------------------ */
+  await section('Team: a photo the database refuses', async () => {
+    if (!team) {
+      note('Single-user build: the refused-entry checks run only against the team build.');
+      return;
+    }
+    await page.goto(PHOTOS);
+    await goTab(page, 'pre-construction');
+    const before = await tabCount(page, 'all');
+    const files0 = await storedFiles(page);
+    // Let any message from before go away first.
+    await page.waitForFunction(() => !document.querySelector('.fixed[role="status"]'), null, { timeout: 6000 });
+    await page.evaluate(() => {
+      window.__statusSeen = [];
+      new MutationObserver(() => document.querySelectorAll('[role="status"]').forEach((e) => window.__statusSeen.push(e.textContent))).observe(document.body, { subtree: true, childList: true, characterData: true });
+      window.__refuseDb = true;
+    });
+    const r1 = await jpeg(page, 'REFUSED_1.jpg', { taken: '2022:05:01 08:00:00', hue: 10 });
+    const r2 = await jpeg(page, 'REFUSED_2.jpg', { taken: '2022:05:01 08:10:00', hue: 60 });
+    await choose(page, [r1, r2], { wait: false });
+    await page.waitForFunction(() => /2 photos could not be added/.test(document.querySelector('[aria-label="Photos being added"]')?.textContent || ''), null, { timeout: 30000 });
+    await page.waitForTimeout(800);
+    const text = await page.locator(PANEL).textContent();
+    const seen = await page.evaluate(() => window.__statusSeen.join(' | '));
+    check('Team: photos whose entry the database refuses are shown as failed, each with "Try again"', /could not be saved to the project/.test(text) && (await page.getByRole('button', { name: 'Try REFUSED_1.jpg again' }).count()) === 1, text);
+    check('Team: no "added" message is shown for them', !/photos added|Photo added/.test(seen), seen.slice(0, 300));
+    check('Team: they do not stay on screen as if saved', (await tabCount(page, 'all')) === before, `${await tabCount(page, 'all')} vs ${before}`);
+    check('Team: their pictures are kept for the retry', (await storedFiles(page)) - files0 === 4, `${(await storedFiles(page)) - files0} files`);
+    await shots(page, 'desktop', '06c-refused');
+    await page.evaluate(() => {
+      window.__refuseDb = false;
+    });
+    await page.getByRole('button', { name: 'Try all again' }).click();
+    await idle(page, 20000);
+    await page.waitForTimeout(500);
+    check('Team: "Try all again" saves them without uploading the pictures again', (await tabCount(page, 'all')) === before + 2 && (await storedFiles(page)) - files0 === 4, `count ${await tabCount(page, 'all')}, files ${(await storedFiles(page)) - files0}`);
+
+    await page.evaluate(() => {
+      window.__refuseDb = true;
+    });
+    await choose(page, [await jpeg(page, 'REFUSED_3.jpg', { taken: '2022:05:02 08:00:00' })], { wait: false });
+    await page.waitForFunction(() => /1 photo could not be added/.test(document.querySelector('[aria-label="Photos being added"]')?.textContent || ''), null, { timeout: 30000 });
+    await page.evaluate(() => {
+      window.__refuseDb = false;
+    });
+    await page.getByRole('button', { name: 'Leave it out' }).click();
+    await idle(page, 5000);
+    await page.waitForTimeout(500);
+    check('Team: leaving a refused photo out deletes its stored pictures', (await storedFiles(page)) - files0 === 4 && (await tabCount(page, 'all')) === before + 2, `files ${(await storedFiles(page)) - files0}`);
+    await page.reload();
+    await page.waitForSelector('h1:has-text("Photos")');
+    await page.waitForFunction((n) => Number(document.querySelector('#photos-tab-all span')?.textContent) === n, before + 2, { timeout: 10000 }).catch(() => undefined);
+    check('Team: after reloading, exactly the retried photos are there', (await tabCount(page, 'all')) === before + 2);
+  });
+
+  /* ------------------------------------------------------------------ */
   let total = 0;
   await section('Search and select', async () => {
     await page.goto(PHOTOS);
@@ -587,9 +767,45 @@ async function section(name, fn) {
     check('In select mode, clicking photos picks them instead of opening them', /2 selected/.test(await bar.textContent()) && openParam(page) === null && (await page.locator(`[data-photo-tile="${first.big}"]`).getAttribute('aria-pressed')) === 'true');
     await shots(page, 'desktop', '10-select');
     const finalBefore = await tabCount(page, 'final');
-    await bar.locator('select').selectOption('Final');
+    // Looking through the phases with the keyboard must not move anything.
+    await bar.getByRole('button', { name: 'Move to' }).focus();
+    await page.keyboard.press('ArrowDown');
+    const menu = bar.getByRole('menu');
+    await menu.waitFor();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowUp');
+    const focusedItem = await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('role'));
+    check('"Move to" opens a list of phases, and arrowing through it moves nothing', focusedItem === 'menuitem' && (await tabCount(page, 'final')) === finalBefore && /2 selected/.test(await bar.textContent()), `focus on ${focusedItem}`);
+    await shots(page, 'desktop', '10b-move-menu');
+    await page.keyboard.press('Escape');
+    check('Esc closes the list and keeps the selection', (await menu.count()) === 0 && /2 selected/.test(await bar.textContent()) && (await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('aria-haspopup'))) === 'menu');
+    await moveTo(page, 'Final');
     check('Selected photos move to another phase together', (await toastSeen(page, '2 photos moved to Final')) && (await tabCount(page, 'final')) === finalBefore + 2 && (await tabCount(page, 'all')) === total);
     check('Select mode ends after the move', (await page.getByRole('toolbar', { name: 'Selected photos' }).count()) === 0);
+
+    // Moving to the phase the photos are already in
+    await goTab(page, 'final');
+    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.locator(`[data-photo-tile="${first.big}"]`).click();
+    const fbar = page.getByRole('toolbar', { name: 'Selected photos' });
+    await fbar.getByRole('button', { name: 'Move to' }).click();
+    const finalItem = fbar.getByRole('menuitem', { name: /^Final/ });
+    check('On a phase tab, that phase is marked as where they already are and cannot be chosen', (await finalItem.getAttribute('aria-disabled')) === 'true' && /Already there/.test(await finalItem.textContent()));
+    await finalItem.click({ force: true });
+    check('Choosing it does nothing', (await fbar.count()) === 1 && (await tabCount(page, 'final')) === finalBefore + 2);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await goTab(page, 'all');
+    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.locator(`[data-photo-tile="${first.big}"]`).click();
+    await page.locator(`[data-photo-tile="${first.png}"]`).click();
+    await moveTo(page, 'Final');
+    check('With a mixed selection, only the photos that actually moved are counted', (await toastSeen(page, '1 photo moved to Final (1 was already there)')) && (await tabCount(page, 'final')) === finalBefore + 3, `final ${await tabCount(page, 'final')}`);
+    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.locator(`[data-photo-tile="${first.png}"]`).click();
+    await moveTo(page, 'Progress');
+    check('Photos can be moved back', (await toastSeen(page, '1 photo moved to Progress')) && (await tabCount(page, 'final')) === finalBefore + 2);
 
     const victims = ids.filter((id) => !Object.values(first).includes(id)).slice(0, 3);
     const filesBefore = await storedFiles(page);
@@ -727,14 +943,18 @@ async function section(name, fn) {
 
     // Delete from the viewer
     const before = await tabCount(page, 'all');
+    await openTile(page, pad);
+    // (Read the order with the photo open: the set being stepped through is fixed at that moment. A
+    // background refresh from the team database just before could otherwise reorder the tiles.)
     const all = await tileIds(page);
     const at = all.indexOf(pad);
-    await openTile(page, pad);
     await viewer.getByRole('button', { name: 'Delete' }).click();
     check('Delete in the viewer asks first', /Delete this photo\?/.test(await viewer.textContent()) && (await tabCount(page, 'all')) === before);
     await viewer.getByRole('button', { name: 'Yes, delete' }).click();
     await page.waitForFunction((id) => !window.location.hash.includes(id), pad);
-    check('Confirming deletes the photo and moves to the next one', (await toastSeen(page, 'Photo deleted')) && (await tabCount(page, 'all')) === before - 1 && openParam(page) === all[at + 1], `open=${openParam(page)}`);
+    const delToast = await toastSeen(page, 'Photo deleted');
+    await page.waitForFunction((n) => Number(document.querySelector('#photos-tab-all span')?.textContent) === n, before - 1, { timeout: 5000 }).catch(() => undefined);
+    check('Confirming deletes the photo and moves to the next one', delToast && (await tabCount(page, 'all')) === before - 1 && openParam(page) === all[at + 1], `toast ${delToast}, count ${await tabCount(page, 'all')} of ${before}, open=${openParam(page)} want ${all[at + 1]} (at ${at}: ${all.slice(Math.max(0, at - 1), at + 3).join(',')})`);
     await closeViewer(page);
     await page.goto(`${PHOTOS}?open=${pad}`);
     check('A link to a deleted photo says so instead of breaking', (await toastSeen(page, 'That photo is no longer on this project')) && openParam(page) === null && (await page.getByRole('dialog').count()) === 0);
@@ -888,6 +1108,23 @@ async function section(name, fn) {
     await page.waitForTimeout(200);
     const y2 = await page.evaluate(() => window.scrollY);
     check('After closing, the page is where it was and focus is on the last photo shown', Math.abs(y2 - y0) < 400 && (await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('data-photo-tile'))) === stepId, `scroll ${y0} -> ${y2}`);
+
+    // Stepping through many photos must not pile full-size pictures up in memory.
+    await openTile(page, visibleId);
+    await fullPicture(page);
+    let most = 0;
+    for (let i = 0; i < 40; i++) {
+      const at = openParam(page);
+      await page.keyboard.press('ArrowRight');
+      await page.waitForFunction((id) => new URL(window.location.href.replace('#', '')).searchParams.get('open') !== id, at, { timeout: 5000 });
+      await fullPicture(page);
+      most = Math.max(most, await fullSizeHeld(page));
+    }
+    check('Stepping through 40 photos holds no more than the photo on show and its neighbours in memory', most > 0 && most <= 3, `at most ${most} full-size pictures held`);
+    note(`Full-size pictures held while stepping through 40 photos: at most ${most}`);
+    await closeViewer(page);
+    await page.waitForTimeout(200);
+    check('Closing the viewer lets go of the full-size pictures', (await fullSizeHeld(page)) === 0, `${await fullSizeHeld(page)} still held`);
     total = now;
   });
 
@@ -925,6 +1162,11 @@ async function section(name, fn) {
     await phone.locator(`[data-photo-tile="${ids[2]}"]`).tap();
     check('Phone: select mode works by touch', /2 selected/.test(await phone.getByRole('toolbar', { name: 'Selected photos' }).textContent()) && (await noSideways()));
     await shots(phone, 'phone', '04-select');
+    await phone.getByRole('toolbar', { name: 'Selected photos' }).getByRole('button', { name: 'Move to' }).tap();
+    const menuBox = await phone.getByRole('menu').boundingBox();
+    check('Phone: the "Move to" list opens fully on screen', menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= 390 && (await noSideways()), JSON.stringify(menuBox));
+    await shots(phone, 'phone', '04b-move-menu');
+    await phone.getByRole('toolbar', { name: 'Selected photos' }).getByRole('button', { name: 'Move to' }).tap();
     await phone.getByRole('button', { name: 'Done' }).tap();
 
     await phone.locator(`[data-photo-tile="${ids[0]}"]`).tap();

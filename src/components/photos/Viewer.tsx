@@ -6,7 +6,9 @@ import { contactById } from '../../lib/store';
 import { fmtBytes, fmtDate, fmtDateTime } from '../../lib/format';
 import { Button, ConfirmButton, cx } from '../ui';
 import { fileExtension, type Photo } from './model';
-import { useFileUrl, warmFileUrl } from './useFileUrl';
+import { claimedKind } from '../../lib/images';
+import { useFileUrl } from './useFileUrl';
+import { keepFullSize, useFullSize, warmFullSize } from './fullSize';
 
 interface ViewerProps {
   photo: Photo;
@@ -89,11 +91,14 @@ export function Viewer(props: ViewerProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Have the neighbours ready so stepping through feels instant.
+  // Have the neighbours ready so stepping through feels instant, and let go of every other full-size
+  // picture: only the one on show and the two either side of it are held.
   useEffect(() => {
-    warmFileUrl(next?.image?.id);
-    warmFileUrl(prev?.image?.id);
-  }, [prev?.image?.id, next?.image?.id]);
+    keepFullSize([photo.image?.id, prev?.image?.id, next?.image?.id]);
+    warmFullSize(next?.image?.id);
+    warmFullSize(prev?.image?.id);
+  }, [photo.image?.id, prev?.image?.id, next?.image?.id]);
+  useEffect(() => () => keepFullSize([]), []);
 
   const title = photo.caption || `${photo.phase} photo`;
   const arrow = 'focus-ring absolute top-1/2 z-10 grid size-11 -translate-y-1/2 place-items-center rounded-full bg-black/50 text-white hover:bg-black/75 sm:size-12';
@@ -131,7 +136,7 @@ export function Viewer(props: ViewerProps) {
 /* ---------- the picture ---------- */
 
 function Stage({ photo, hasPrev, hasNext, onPrev, onNext, onDownload }: { photo: Photo; hasPrev: boolean; hasNext: boolean; onPrev: () => void; onNext: () => void; onDownload: () => void }) {
-  const full = useFileUrl(photo.image?.id);
+  const full = useFullSize(photo.image?.id);
   const thumb = useFileUrl(photo.thumb?.id);
   const [fullShown, setFullShown] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
@@ -221,7 +226,9 @@ function Stage({ photo, hasPrev, hasNext, onPrev, onNext, onDownload }: { photo:
               <>
                 <div className="font-display text-[20px] font-bold">This picture can't be shown here</div>
                 <p className="max-w-sm text-[14px] text-white/75">
-                  {photo.image!.name} is {fileExtension(photo.image!.name) ? `a ${fileExtension(photo.image!.name)} file` : 'in a format'} this browser can't open. It is stored safely as it was added. Download it to open it on your computer or phone.
+                  {claimedKind(photo.image!.name, photo.image!.type) !== 'unknown'
+                    ? `${photo.image!.name} appears to be damaged: it is a ${fileExtension(photo.image!.name) || 'picture'} file that will not open. You can still download it to check it on another device.`
+                    : `${photo.image!.name} is ${fileExtension(photo.image!.name) ? `a ${fileExtension(photo.image!.name)} file` : 'in a format'} this browser can't open. It is stored safely as it was added. Download it to open it on your computer or phone.`}
                 </p>
                 <Button icon={<Download size={16} />} onClick={onDownload}>
                   Download {fmtBytes(photo.image!.size)}

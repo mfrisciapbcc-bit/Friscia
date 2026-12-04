@@ -94,6 +94,17 @@ export interface StoreApi {
 
 const StoreContext = createContext<StoreApi | null>(null);
 
+const createOutcomes = new WeakMap<ToolRecord, Promise<void>>();
+
+/**
+ * For a record just made with createRecord: resolves once the server has stored it, or rejects if the
+ * server refused it (the record then drops off the screen with the reload that follows). Resolves at
+ * once in single-user mode.
+ */
+export function whenCreated(record: ToolRecord): Promise<void> {
+  return createOutcomes.get(record) ?? Promise.resolve();
+}
+
 export function nextNumber(records: ToolRecord[], projectId: ID, prefix: string, pad: number): string {
   let max = 0;
   for (const r of records) {
@@ -328,16 +339,21 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
     };
   }, [refresh]);
 
-  /** Send a change to the server, in order. On failure, show it and reload the truth. */
+  /**
+   * Send a change to the server, in order. On failure, show it and reload the truth.
+   * Returns that change's own outcome, for the few callers that need to know (it rejects if it failed).
+   */
   const push = useCallback(
-    (op: () => Promise<unknown>) => {
-      if (!TEAM_MODE) return;
-      queue.current = queue.current
-        .then(op)
-        .catch((e) => {
-          setSyncError(`Your last change didn't save: ${remote.errorText(e)}. Showing the latest saved data.`);
-          void refresh();
-        });
+    (op: () => Promise<unknown>): Promise<void> => {
+      if (!TEAM_MODE) return Promise.resolve();
+      const run = queue.current.then(op);
+      queue.current = run.catch((e) => {
+        setSyncError(`Your last change didn't save: ${remote.errorText(e)}. Showing the latest saved data.`);
+        void refresh();
+      });
+      const outcome = run.then(() => undefined);
+      outcome.catch(() => undefined); // callers that don't ask are covered by the handler above
+      return outcome;
     },
     [refresh],
   );
@@ -475,11 +491,12 @@ export function StoreProvider({ children, team }: { children: ReactNode; team?: 
           record.number = nextNumber(current, projectId, tool.numberPrefix, tool.numberPad);
           return { ...d, records: { ...d.records, [toolKey]: [...current, record] } };
         });
-        push(async () => {
+        const saved = push(async () => {
           // The server hands out the final number so teammates never get duplicates.
           const number = await remote.createRecord(tool, record);
           if (number !== record.number) mapRecord(toolKey, record.id, (r) => ({ ...r, number }));
         });
+        createOutcomes.set(record, saved);
         return record;
       },
       updateRecord: (toolKey, id, patch) => {

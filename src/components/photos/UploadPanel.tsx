@@ -14,11 +14,18 @@ export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem
   const done = items.filter((i) => i.status === 'done' || i.status === 'saving').length;
   const finishing = items.some((i) => i.status === 'saving');
   const failed = items.filter((i) => i.status === 'failed');
+  const retryable = failed.filter((i) => i.retryable).length;
   const going = items.filter((i) => i.status === 'preparing' || i.status === 'uploading');
   const waiting = items.filter((i) => i.status === 'waiting').length;
   const busy = items.some((i) => isActive(i.status));
 
   if (!total && !elsewhere) return null;
+
+  /** Drops failed photos from the list. Once none are left and nothing is going, the batch is over: clear it quietly. */
+  const leaveOut = (id?: string) => {
+    clearUploads(projectId, 'failed', id);
+    if (!busy && (!id || failed.length === 1)) clearUploads(projectId, 'done');
+  };
 
   const credit = items.reduce((s, i) => s + (i.status === 'done' || i.status === 'failed' ? 1 : i.status === 'saving' ? 0.92 : i.status === 'uploading' ? 0.65 : i.status === 'preparing' ? 0.3 : 0), 0);
   const now = going[0] ? (going.length > 1 ? `${going[0].name} and ${going.length - 1} more` : going[0].name) : busy && finishing && !waiting ? 'Saving to the team database' : '';
@@ -44,7 +51,7 @@ export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {failed.length > 1 && (
+              {retryable > 1 && (
                 <Button size="sm" icon={<RotateCw size={14} />} onClick={() => retryUploads(projectId)}>
                   Try all again
                 </Button>
@@ -55,7 +62,7 @@ export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem
                 </Button>
               )}
               {!busy && failed.length > 0 && (
-                <Button size="sm" variant="ghost" onClick={() => clearUploads(projectId, 'failed')}>
+                <Button size="sm" variant="ghost" onClick={() => leaveOut()}>
                   Leave {failed.length === 1 ? 'it' : 'them'} out
                 </Button>
               )}
@@ -72,10 +79,12 @@ export function UploadPanel({ items, projectId, elsewhere }: { items: UploadItem
                     <div className="text-[13px] text-danger">{f.error}</div>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <Button size="sm" icon={<RotateCw size={14} />} onClick={() => retryUploads(projectId, f.id)} aria-label={`Try ${f.name} again`}>
-                      Try again
-                    </Button>
-                    <button type="button" className="focus-ring rounded-md p-1.5 text-ink-2 hover:bg-surface hover:text-ink" onClick={() => clearUploads(projectId, 'failed', f.id)} aria-label={`Leave out ${f.name}`} title="Leave this one out">
+                    {f.retryable && (
+                      <Button size="sm" icon={<RotateCw size={14} />} onClick={() => retryUploads(projectId, f.id)} aria-label={`Try ${f.name} again`}>
+                        Try again
+                      </Button>
+                    )}
+                    <button type="button" className="focus-ring rounded-md p-1.5 text-ink-2 hover:bg-surface hover:text-ink" onClick={() => leaveOut(f.id)} aria-label={`Leave out ${f.name}`} title="Leave this one out">
                       <X size={16} />
                     </button>
                   </div>

@@ -118,16 +118,3 @@ export function useFileUrl(id: string | undefined, lazy = false): FileUrlState {
 
   return { ref: setEl, url: current.url, failed: !!current.failed, missing: !!current.missing, onError };
 }
-
-/** Fetch a file ahead of time (the next photo in the viewer) so it is ready when asked for. */
-export function warmFileUrl(id: string | undefined): void {
-  if (!id || inHand(id)) return;
-  ask(id).then(
-    (url) => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.src = url;
-    },
-    () => undefined,
-  );
-}

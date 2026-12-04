@@ -385,3 +385,48 @@ export async function shrinkPhoto(file: Blob, decodeWith: DecodeWith = 'any'): P
     for (const c of new Set([first, fullCanvas, thumbCanvas])) if (c) release(c);
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* What kind of picture a file really is                               */
+/* ------------------------------------------------------------------ */
+
+export type PictureKind = 'jpeg' | 'png' | 'gif' | 'webp' | 'bmp' | 'heif' | 'tiff' | 'unknown';
+
+/** Formats every current browser opens. A file of one of these that will not open is damaged, not unsupported. */
+const OPENS_EVERYWHERE: ReadonlySet<PictureKind> = new Set<PictureKind>(['jpeg', 'png', 'gif', 'webp', 'bmp']);
+
+/** Reads the kind from the first bytes of the file (at least 12), whatever its name says. */
+export function sniffPicture(b: Uint8Array): PictureKind {
+  const at = (i: number, text: string) => text.split('').every((ch, k) => b[i + k] === ch.charCodeAt(0));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
+  if (b[0] === 0x89 && at(1, 'PNG')) return 'png';
+  if (at(0, 'GIF8')) return 'gif';
+  if (at(0, 'RIFF') && at(8, 'WEBP')) return 'webp';
+  if (at(0, 'BM') && b.length > 14) return 'bmp';
+  if (at(4, 'ftyp')) return 'heif'; // HEIC, HEIF and AVIF all start this way
+  if (isTiffHeader(b, 0)) return 'tiff'; // also camera raw files such as DNG
+  return 'unknown';
+}
+
+/** The kind a file claims to be, from its type or the end of its name. */
+export function claimedKind(name: string, type: string): PictureKind {
+  const t = type.toLowerCase();
+  const ext = (/\.([a-z0-9]+)$/i.exec(name)?.[1] ?? '').toLowerCase();
+  if (t === 'image/jpeg' || t === 'image/jpg' || ext === 'jpg' || ext === 'jpeg' || ext === 'jfif') return 'jpeg';
+  if (t === 'image/png' || ext === 'png') return 'png';
+  if (t === 'image/gif' || ext === 'gif') return 'gif';
+  if (t === 'image/webp' || ext === 'webp') return 'webp';
+  if (t === 'image/bmp' || ext === 'bmp') return 'bmp';
+  return 'unknown';
+}
+
+/**
+ * For a file the browser could not open: true when it is a kind every browser
+ * opens (by its contents, or by its name when the contents are not recognised),
+ * so the file itself must be damaged. False for formats like HEIC that some
+ * browsers simply do not read, which are worth keeping as they are.
+ */
+export function looksDamaged(head: Uint8Array, name: string, type: string): boolean {
+  const kind = sniffPicture(head);
+  return OPENS_EVERYWHERE.has(kind !== 'unknown' ? kind : claimedKind(name, type));
+}

@@ -2,7 +2,7 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, ty
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { Camera, CheckSquare, ImagePlus, Search, Trash2, Upload, X } from 'lucide-react';
 import { useProjectRoute } from '../lib/hooks';
-import { useStore } from '../lib/store';
+import { useStore, whenCreated } from '../lib/store';
 import { PHOTO_PHASES, type PhotoPhase } from '../lib/tools';
 import type { Project } from '../lib/types';
 import { fmtBytes, plural } from '../lib/format';
@@ -12,7 +12,9 @@ import { AddPhotosDialog } from '../components/photos/AddPhotosDialog';
 import { Gallery } from '../components/photos/Gallery';
 import { UploadPanel } from '../components/photos/UploadPanel';
 import { Viewer } from '../components/photos/Viewer';
+import { MoveMenu } from '../components/photos/MoveMenu';
 import { downloadFile } from '../components/photos/download';
+import { photoKey, sortOutRepeats, type Chosen } from '../components/photos/duplicates';
 import { PHASE_INFO, comparePhotos, groupByDay, looksLikePicture, tabFromSlug, tabSlug, toPhoto, type PhaseTab, type Photo, type PhotoGroup } from '../components/photos/model';
 import { addPhotos, clearUploads, isActive, setPhotoSink, useUploads, type BatchOptions } from '../components/photos/uploads';
 import { NotFound } from './NotFound';
@@ -27,7 +29,7 @@ export default function PhotosPage() {
 }
 
 function PhotosScreen({ project }: { project: Project }) {
-  const { data, createRecord, updateRecord, deleteRecord, whenSaved } = useStore();
+  const { data, createRecord, updateRecord, deleteRecord, whenSaved, refresh } = useStore();
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -36,7 +38,8 @@ function PhotosScreen({ project }: { project: Project }) {
   const [q, setQ] = useState('');
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
-  const [pending, setPending] = useState<{ files: File[]; skipped: number } | null>(null);
+  /** Files chosen and waiting for the "Add photos" dialog. `keys` is filled in once each file has been looked at. */
+  const [pending, setPending] = useState<{ files: File[]; skipped: number; keys: string[] | null } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [leaveTo, setLeaveTo] = useState<string | null>(null);
   const [toast, setToast] = useState('');
@@ -57,6 +60,8 @@ function PhotosScreen({ project }: { project: Project }) {
   }, [photos]);
   const areas = useMemo(() => [...new Set(photos.map((p) => p.area).filter(Boolean))].sort((a, b) => a.localeCompare(b)), [photos]);
   const storedBytes = useMemo(() => photos.reduce((s, p) => s + p.bytes, 0), [photos]);
+  /** Every stored picture in use by a photo, across projects: an upload whose entry was saved after all is spotted by it. */
+  const imagesInUse = useMemo(() => new Set((records ?? []).map((r) => toPhoto(r).image?.id).filter((x): x is string => !!x)), [records]);
 
   const tab = tabFromSlug(params.get('phase'));
   const needle = useDeferredValue(q).trim().toLowerCase();
@@ -65,8 +70,8 @@ function PhotosScreen({ project }: { project: Project }) {
   const picked = useMemo(() => visible.filter((p) => selected.has(p.id)), [visible, selected]);
 
   // The tiles are memoised, so what they call must not change from one draw to the next.
-  const latest = useRef({ visible, params, location, createRecord, deleteRecord, whenSaved });
-  latest.current = { visible, params, location, createRecord, deleteRecord, whenSaved };
+  const latest = useRef({ visible, params, location, createRecord, deleteRecord, refresh, imagesInUse });
+  latest.current = { visible, params, location, createRecord, deleteRecord, refresh, imagesInUse };
 
   const search = (change: (next: URLSearchParams) => void) => {
     const next = new URLSearchParams(latest.current.params);
@@ -83,7 +88,19 @@ function PhotosScreen({ project }: { project: Project }) {
   /* ---------- adding ---------- */
 
   useEffect(() => {
-    setPhotoSink({ create: (projectId, values) => latest.current.createRecord('photos', projectId, values), whenSaved: () => latest.current.whenSaved() });
+    // Several refused photos share one reload.
+    let reloading: Promise<void> | null = null;
+    setPhotoSink({
+      create: (projectId, values) => {
+        const record = latest.current.createRecord('photos', projectId, values);
+        return { record, saved: whenCreated(record) };
+      },
+      has: (imageId) => latest.current.imagesInUse.has(imageId),
+      reload: () =>
+        (reloading ??= latest.current.refresh().finally(() => {
+          reloading = null;
+        })),
+    });
   }, []);
 
   const mine = useMemo(() => uploads.filter((u) => u.projectId === project.id), [uploads, project.id]);
@@ -97,39 +114,69 @@ function PhotosScreen({ project }: { project: Project }) {
     clearUploads(project.id, 'done');
   }, [mine, project.id]);
 
+  /** Files chosen or dropped. With the dialog already open, they join the ones in it. */
   const offer = useCallback((list: File[]) => {
     const files = list.filter(looksLikePicture);
     if (!files.length) {
       if (list.length) setToast(list.length === 1 ? 'That file is not a picture' : 'Those files are not pictures');
       return;
     }
-    setPending({ files, skipped: list.length - files.length });
+    setPending((cur) => (cur ? { files: [...cur.files, ...files], skipped: cur.skipped + list.length - files.length, keys: null } : { files, skipped: list.length - files.length, keys: null }));
   }, []);
 
-  const confirmAdd = (options: BatchOptions) => {
-    if (!pending) return;
-    addPhotos(pending.files, options);
+  // Look at each chosen file to spot the ones already on this project.
+  useEffect(() => {
+    if (!pending || pending.keys) return;
+    const files = pending.files;
+    let alive = true;
+    void Promise.all(files.map(photoKey)).then((keys) => {
+      if (alive) setPending((cur) => (cur && cur.files === files ? { ...cur, keys } : cur));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [pending]);
+
+  const batch = useMemo(() => {
+    if (!pending?.keys) return null;
+    const already = new Set<string>();
+    for (const p of photos) if (p.sourceKey) already.add(p.sourceKey);
+    // (A photo that failed is not counted: choosing it again is a fair way to try again, and it replaces the failed one.)
+    for (const u of mine) if (u.key && u.status !== 'failed') already.add(u.key);
+    return sortOutRepeats(pending.files, pending.keys, already);
+  }, [pending, photos, mine]);
+
+  const confirmAdd = (options: BatchOptions, chosen: Chosen[]) => {
+    if (!pending || !chosen.length) return;
+    addPhotos(chosen, options);
     setPending(null);
     // Show them arriving: move to the phase they are going into unless "All" is showing.
     if (tab !== 'all' && tab !== options.phase) setTab(options.phase);
     window.scrollTo({ top: 0 });
   };
 
-  const idle = !pending && !params.get('open');
+  // Files dragged over the window are always caught, so a stray drop never swaps the app for the picture.
+  // Over the gallery they are offered for adding; with the add dialog open they join it; over the viewer
+  // or another question they are turned away.
+  const dropMode: 'add' | 'join' | 'none' = params.get('open') || leaveTo !== null ? 'none' : pending ? 'join' : 'add';
+  const dropModeRef = useRef(dropMode);
+  dropModeRef.current = dropMode;
   useEffect(() => {
-    if (!idle) return;
+    if (dropMode !== 'add') setDragging(false);
+  }, [dropMode]);
+  useEffect(() => {
     let depth = 0;
     const hasFiles = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
     const enter = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
       depth++;
-      setDragging(true);
+      if (dropModeRef.current === 'add') setDragging(true);
     };
     const over = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (e.dataTransfer) e.dataTransfer.dropEffect = dropModeRef.current === 'none' ? 'none' : 'copy';
     };
     const leave = (e: DragEvent) => {
       if (!hasFiles(e)) return;
@@ -141,7 +188,7 @@ function PhotosScreen({ project }: { project: Project }) {
       e.preventDefault();
       depth = 0;
       setDragging(false);
-      offer(Array.from(e.dataTransfer?.files ?? []));
+      if (dropModeRef.current !== 'none') offer(Array.from(e.dataTransfer?.files ?? []));
     };
     window.addEventListener('dragenter', enter);
     window.addEventListener('dragover', over);
@@ -154,7 +201,7 @@ function PhotosScreen({ project }: { project: Project }) {
       window.removeEventListener('drop', drop);
       setDragging(false);
     };
-  }, [idle, offer]);
+  }, [offer]);
 
   // Photos keep uploading if you go to another page, but say so before leaving this one.
   // (Closing or reloading the tab is covered by the browser's own "leave site?" question.)
@@ -302,8 +349,14 @@ function PhotosScreen({ project }: { project: Project }) {
     anchor.current = null;
   };
   const moveSelected = (phase: PhotoPhase) => {
-    for (const p of picked) if (p.phase !== phase) updateRecord('photos', p.id, { phase });
-    setToast(`${plural(picked.length, 'photo')} moved to ${phase}`);
+    const moving = picked.filter((p) => p.phase !== phase);
+    if (!moving.length) {
+      setToast(picked.length === 1 ? `That photo is already in ${phase}` : `Those photos are already in ${phase}`);
+      return;
+    }
+    for (const p of moving) updateRecord('photos', p.id, { phase });
+    const stayed = picked.length - moving.length;
+    setToast(`${plural(moving.length, 'photo')} moved to ${phase}${stayed ? ` (${stayed} ${stayed === 1 ? 'was' : 'were'} already there)` : ''}`);
     stopSelecting();
   };
   const deleteSelected = () => {
@@ -439,18 +492,7 @@ function PhotosScreen({ project }: { project: Project }) {
               {picked.length === visible.length && visible.length > 0 ? 'Clear' : `Select all ${visible.length}`}
             </button>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              <select
-                className="input input-sm w-auto font-semibold"
-                aria-label="Move selected photos to a phase"
-                value=""
-                disabled={!picked.length}
-                onChange={(e) => e.target.value && moveSelected(e.target.value as PhotoPhase)}
-              >
-                <option value="">Move to…</option>
-                {PHOTO_PHASES.map((p) => (
-                  <option key={p}>{p}</option>
-                ))}
-              </select>
+              <MoveMenu disabled={!picked.length} already={(phase) => picked.every((p) => p.phase === phase)} onMove={moveSelected} />
               {picked.length ? (
                 <ConfirmButton size="sm" label="Delete" icon={<Trash2 size={15} />} prompt={`Delete ${plural(picked.length, 'photo')}?`} onConfirm={deleteSelected} />
               ) : (
@@ -493,7 +535,18 @@ function PhotosScreen({ project }: { project: Project }) {
         </div>
       </Panel>
 
-      {pending && <AddPhotosDialog files={pending.files} skipped={pending.skipped} projectId={project.id} defaultPhase={tab === 'all' ? 'Progress' : tab} areas={areas} onCancel={() => setPending(null)} onConfirm={confirmAdd} />}
+      {pending && (
+        <AddPhotosDialog
+          files={pending.files}
+          batch={batch}
+          skipped={pending.skipped}
+          projectId={project.id}
+          defaultPhase={tab === 'all' ? 'Progress' : tab}
+          areas={areas}
+          onCancel={() => setPending(null)}
+          onConfirm={confirmAdd}
+        />
+      )}
 
       {openPhoto && at >= 0 && (
         <Viewer
