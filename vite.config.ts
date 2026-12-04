@@ -22,7 +22,8 @@ function pdfData(): Plugin {
   return {
     name: 'groundwork-pdf-data',
     configResolved(config) {
-      outDir = `${config.root}/${config.build.outDir}`;
+      // An absolute --outDir is used as given; a relative one is under the project folder.
+      outDir = config.build.outDir.startsWith('/') ? config.build.outDir : `${config.root}/${config.build.outDir}`;
       isBuild = config.command === 'build';
     },
     async closeBundle() {
