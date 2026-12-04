@@ -1,6 +1,7 @@
 // Tests the assistant relay (supabase/functions/assistant/index.ts) for real.
 //
 //   node tests/relay/relay-test.mjs [relay base URL, default http://localhost:5354]
+//   RELAY_TEST_PORTS=5317,5318,5306 node tests/relay/relay-test.mjs http://localhost:5316   (other ports)
 //
 // It starts three things itself and stops them when it finishes:
 //   port 5314  a stand-in for Anthropic that answers in the API's real wire format
@@ -23,9 +24,8 @@ import { startMockAnthropic, startMockDatabase, startPgDatabase, pgAvailable, ru
 const BASE = (process.argv[2] ?? 'http://localhost:5354').replace(/\/+$/, '');
 const RELAY = `${BASE}/functions/v1/assistant`;
 const RELAY_PORT = new URL(BASE).port || '80';
-const ANTHROPIC_PORT = 5314;
-const DB_PORT = 5315;
-const PAGE_PORT = 5304;
+// The other ports can be moved with RELAY_TEST_PORTS="anthropic,database,page" (for running beside other tests).
+const [ANTHROPIC_PORT, DB_PORT, PAGE_PORT] = (process.env.RELAY_TEST_PORTS ?? '5314,5315,5304').split(',').map(Number);
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 // Made-up values. Each is distinctive so a test can prove where it did and did not travel.

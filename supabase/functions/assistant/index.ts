@@ -275,7 +275,8 @@ function problemWith(body: unknown): string | null {
     return `"${shown(key)}" is not something this assistant passes on to the AI service.`;
   }
   if (typeof body.model !== 'string' || !ALLOWED_MODELS.includes(body.model)) {
-    return `That AI model is not one this assistant can use. The choices are ${ALLOWED_MODELS.join(', ')}.`;
+    // Usually the app was updated with a new model and this function was not: the Team page says so.
+    return 'The AI model chosen on the Team page is not one this copy of the assistant function can use. An admin can choose another model there, or update the function if the Team page says it is out of date.';
   }
   if (body.tools != null) {
     if (!Array.isArray(body.tools)) return '"tools" has to be a list.';

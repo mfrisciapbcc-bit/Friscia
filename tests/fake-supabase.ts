@@ -385,9 +385,20 @@ const fileDelete = (path: string) => fileTx('readwrite', (s) => s.delete(path));
 
 type AuthCb = (event: string, session: unknown) => void;
 const authListeners = new Set<AuthCb>();
+/**
+ * A sign-in token shaped like Supabase's (header.payload.signature), different for every sign-in,
+ * so a test can follow one person's token and tell it apart from anyone else's. Nothing here
+ * checks the signature; a stand-in database used by a test may read the payload.
+ */
+function accessToken(email: string): string {
+  const part = (v: Json) => btoa(JSON.stringify(v)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const now = Math.floor(Date.now() / 1000);
+  return `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ sub: `user-${email}`, email, role: 'authenticated', aal: 'aal1', session_id: hex(), iat: now, exp: now + 3600 })}.fake-signature-${hex()}`;
+}
+
 function setSession(email: string | null, event: string) {
   const fullName = email ? load().names?.[email] : undefined;
-  const session = email ? { access_token: 'fake', user: { email, user_metadata: fullName ? { full_name: fullName } : {} } } : null;
+  const session = email ? { access_token: accessToken(email), user: { email, user_metadata: fullName ? { full_name: fullName } : {} } } : null;
   if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
   else sessionStorage.removeItem(SESSION_KEY);
   setTimeout(() => authListeners.forEach((cb) => cb(event, session)), 0);

@@ -19,7 +19,7 @@
  */
 import type Anthropic from '@anthropic-ai/sdk';
 import { aiModel } from '../lib/aiModels';
-import { assistantAuth } from '../lib/backend';
+import { assistantAuth, supabaseAnswers } from '../lib/backend';
 import { todayISO } from '../lib/format';
 import type { StoreApi } from '../lib/store';
 import { companyById, contactById } from '../lib/store';
@@ -205,15 +205,30 @@ interface Explained {
 export function explain(err: unknown, isAdmin: boolean): Explained {
   const Client = sdk?.default;
   if (Client && err instanceof Client.APIError) {
-    const body = (err.error ?? {}) as { relay?: string; limit?: number; error?: { message?: string } };
+    const body = (typeof err.error === 'object' && err.error !== null ? err.error : {}) as { type?: string; relay?: string; limit?: number; request_id?: string; error?: { type?: string; message?: string } };
     const message = String(body.error?.message ?? '');
     const relay = body.relay;
     const type: string | null = err.type;
-    if (relay === 'not_signed_in' || (!relay && err.status === 401)) {
+    /** Shaped like an error from Anthropic itself (passed through by the relay), not from Supabase in front of it. */
+    const fromAnthropic = body.type === 'error' && typeof body.error?.type === 'string' && !relay;
+    if (relay === 'not_signed_in') {
       return { text: 'Your sign-in has expired, so the assistant could not answer. Sign out and back in, then ask again.', actions: ['retry', 'signout'] };
+    }
+    if (err.status === 401) {
+      // Not from the relay (it marks every 401 of its own, and turns Anthropic's into key_rejected): Supabase
+      // turned the request away before the relay ran, usually because its own sign-in check is still on.
+      return isAdmin
+        ? { text: 'Supabase turned the request away before it reached the assistant. Sign out and back in; if that does not fix it, check the assistant setup on the Team page (step 4).', actions: ['signout', 'team'] }
+        : { text: 'Supabase turned the request away before it reached the assistant. Sign out and back in; if that does not fix it, ask a team admin to check the assistant setup.', actions: ['retry', 'signout'] };
     }
     if (relay === 'not_on_team') {
       return { text: 'You are signed in, but you are not on this team yet, so the assistant is not available to you. Ask a team admin to add you.', actions: [], setup: true };
+    }
+    if (relay === 'daily_limit' && body.limit === 0) {
+      // An admin set the limit to 0, which pauses the assistant for everyone.
+      return isAdmin
+        ? { text: 'The assistant is paused, because the daily limit on the Team page is set to 0. Raise it there to turn the assistant back on.', actions: ['team'], setup: true }
+        : { text: 'The assistant is paused for now. Ask a team admin to turn it back on.', actions: [], setup: true };
     }
     if (relay === 'daily_limit') {
       // The allowance is each person's own, not the team's, and every look-up uses one request.
@@ -222,6 +237,12 @@ export function explain(err: unknown, isAdmin: boolean): Explained {
         text: `You have used ${mine} for today. Each look-up the assistant makes counts as one. It resets tomorrow.${isAdmin ? " You can raise each person's daily limit on the Team page." : ''}`,
         actions: isAdmin ? ['team'] : [],
       };
+    }
+    if (err.status === 404 && fromAnthropic) {
+      // Anthropic's own "not found": the chosen model is not available to the team's AI account.
+      return isAdmin
+        ? { text: "The AI model chosen for the assistant is not available on the team's AI account. Choose another model on the Team page.", actions: ['team'] }
+        : { text: "The AI model chosen for the assistant is not available on the team's AI account. Ask a team admin to choose another one on the Team page.", actions: [] };
     }
     if (relay === 'not_set_up' || err.status === 404) {
       return isAdmin
@@ -237,7 +258,8 @@ export function explain(err: unknown, isAdmin: boolean): Explained {
       return { text: 'This conversation has grown too long to send. Start a new chat to carry on.', actions: ['new'] };
     }
     if (relay === 'bad_request') {
-      return { text: `The assistant could not send that. ${message || 'The request was not accepted.'}${isAdmin ? ' If it keeps happening, check the model chosen on the Team page.' : ''}`, actions: isAdmin ? ['retry', 'team'] : ['retry', 'new'] };
+      const hint = isAdmin && !/Team page/.test(message) ? ' If it keeps happening, check the model chosen on the Team page.' : '';
+      return { text: `The assistant could not send that. ${message || 'The request was not accepted.'}${hint}`, actions: isAdmin ? ['retry', 'team'] : ['retry', 'new'] };
     }
     if (err.status === 402 || type === 'billing_error' || /credit balance/i.test(message)) {
       return isAdmin
@@ -255,6 +277,11 @@ export function explain(err: unknown, isAdmin: boolean): Explained {
     if (err.status === 429 || type === 'rate_limit_error') {
       return { text: 'The AI service is handling a lot of requests right now. Wait a minute and try again.', actions: ['retry'] };
     }
+    if (err.status !== undefined && err.status >= 500 && err.status !== 529 && type === 'api_error' && !relay && !body.request_id && !err.requestID && message && message.length <= 200) {
+      // A passing problem the relay itself reports (the team database or the AI service could not be
+      // reached), in a plain sentence written to be shown. Anthropic's own errors carry a request id.
+      return { text: message, actions: ['retry'] };
+    }
     if (type === 'overloaded_error' || type === 'api_error' || type === 'timeout_error' || (err.status !== undefined && err.status >= 500)) {
       return { text: 'The AI service is busy right now. Try again in a moment.', actions: ['retry'] };
     }
@@ -264,6 +291,22 @@ export function explain(err: unknown, isAdmin: boolean): Explained {
     return { text: 'Something in this conversation could not be sent. Try again. If it keeps happening, start a new chat.', actions: ['retry', 'new'] };
   }
   return { text: 'The answer was interrupted and could not be finished. Check your connection and try again.', actions: ['retry'] };
+}
+
+/**
+ * Like explain(), but when nothing came back at all it first asks whether the team's Supabase
+ * answers. If it does, the connection is fine and it is the assistant's function that is missing or
+ * closed off: Supabase's own "not found" for a function that was never added carries nothing a
+ * browser may read, so it looks just like a lost connection.
+ */
+async function explainFailure(err: unknown, isAdmin: boolean): Promise<Explained> {
+  const said = explain(err, isAdmin);
+  const Client = sdk?.default;
+  const unanswered = !!Client && err instanceof Client.APIConnectionError && !(err instanceof Client.APIConnectionTimeoutError);
+  if (!unanswered || (typeof navigator !== 'undefined' && navigator.onLine === false) || !(await supabaseAnswers())) return said;
+  return isAdmin
+    ? { text: 'The assistant is not answering. It may not be set up yet. Press Check connection on the Team page to see what to do.', actions: ['team', 'retry'], setup: true }
+    : { text: 'The assistant is not answering. It may not be set up yet. Ask a team admin to check it on the Team page.', actions: ['retry'], setup: true };
 }
 
 class Engine {
@@ -686,7 +729,7 @@ class Engine {
     } catch (err) {
       if (epoch !== this.epoch) return;
       if (err instanceof Stopped || this.stopping) this.settleInterrupted('The person pressed Stop while you were answering, so your last reply was cut off where they stopped it.');
-      else this.fail(err);
+      else await this.fail(err, epoch);
     } finally {
       // The conversation this run belonged to has been replaced: nothing here is ours to touch.
       if (epoch !== this.epoch) return;
@@ -697,6 +740,11 @@ class Engine {
       if (this.c.status === 'idle' && !this.c.canRetry) this.checkLength();
       this.save();
       this.emit();
+      // Near the daily limit the count is on screen: bring it up to date after the requests just made.
+      if (this.allowance) {
+        this.healthAt = 0;
+        void this.checkSetup();
+      }
     }
   }
 
@@ -883,8 +931,9 @@ class Engine {
     this.announce = 'Stopped.';
   }
 
-  private fail(err: unknown): void {
-    const said = explain(err, this.isAdmin());
+  private async fail(err: unknown, epoch: number): Promise<void> {
+    const said = await explainFailure(err, this.isAdmin());
+    if (epoch !== this.epoch) return;
     this.notice('error', said.text, said.actions);
     this.c.canRetry = said.actions.includes('retry');
     if (said.setup) this.banner = { text: said.text, actions: said.actions.filter((a) => a === 'team') };
@@ -922,6 +971,10 @@ class Engine {
       if (h.member === false) this.banner = { text: 'You are signed in, but you are not on this team yet, so the assistant is not available to you. Ask a team admin to add you.', actions: [] };
       else if (h.hasKey === false || h.database === false) {
         this.banner = admin ? { text: 'The assistant is not set up yet. The setup steps are on the Team page.', actions: ['team'] } : { text: 'The assistant is not set up yet. Ask a team admin to finish setting it up.', actions: [] };
+      } else if (h.limit === 0) {
+        this.banner = admin
+          ? { text: 'The assistant is paused, because the daily limit on the Team page is set to 0. Raise it there to turn the assistant back on.', actions: ['team'] }
+          : { text: 'The assistant is paused for now. Ask a team admin to turn it back on.', actions: [] };
       } else {
         this.banner = null;
         if (typeof h.limit === 'number' && typeof h.usedToday === 'number' && h.limit > 0) {
@@ -930,8 +983,8 @@ class Engine {
         }
       }
     } catch (err) {
+      const said = await explainFailure(err, this.isAdmin());
       if (epoch !== this.epoch) return;
-      const said = explain(err, this.isAdmin());
       // Only a real setup problem is worth a banner. A hiccup on this check is not; the first question will tell.
       this.banner = said.setup ? { text: said.text, actions: said.actions.filter((a) => a === 'team') } : null;
       if (!said.setup) this.healthAt = 0;

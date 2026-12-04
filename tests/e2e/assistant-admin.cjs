@@ -16,6 +16,8 @@ const path = require('node:path');
 const BASE = (process.argv[2] || 'http://localhost:5304').replace(/\/+$/, '') + '/';
 const SHOTS = process.argv[3] || '';
 const HEALTH = 'https://fake.supabase.test/functions/v1/assistant/health';
+// The person's own sign-in token, as the fake Supabase hands it out (shaped like a real one).
+const SIGNED_IN = /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/;
 const RELAY_SOURCE = fs.readFileSync(path.join(__dirname, '../../supabase/functions/assistant/index.ts'), 'utf8');
 const MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
 
@@ -182,7 +184,7 @@ async function shot(page, name) {
     let text = await runCheck(admin, { status: 404, body: { code: 'NOT_FOUND', message: 'Requested function was not found' } }, 'not_added');
     check('function not added yet (404): says so and points at step 3', /has not been added yet/.test(text) && /Step 3/i.test(text) && JSON.stringify(await markedSteps(admin.page)) === '[3]', text);
     const call = admin.healthCalls.at(-1);
-    check('the check asks the right address with the person\'s own sign-in', call.url === `${HEALTH}?deep=1` && call.headers.authorization === 'Bearer fake' && call.headers.apikey === 'fake-anon-key', call);
+    check('the check asks the right address with the person\'s own sign-in', call.url === `${HEALTH}?deep=1` && SIGNED_IN.test(call.headers.authorization) && call.headers.apikey === 'fake-anon-key', call);
     check('the result shows when it was checked', /Checked at \d/.test(text), text);
 
     text = await runCheck(admin, { abort: true }, 'no_answer');

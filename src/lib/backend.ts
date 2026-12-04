@@ -414,7 +414,7 @@ export interface AssistantCheck {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** Does the team's Supabase project answer at all? Tells "the function is missing" apart from "no connection". */
-async function supabaseAnswers(): Promise<boolean> {
+export async function supabaseAnswers(): Promise<boolean> {
   try {
     const res = (await sb().rpc('is_member')) as { error: unknown; status?: number };
     return !res.error || (typeof res.status === 'number' && res.status > 0);

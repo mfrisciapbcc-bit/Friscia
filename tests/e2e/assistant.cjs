@@ -8,7 +8,7 @@
 // No AI key is involved. The app's requests to the relay are answered here with scripted replies in
 // the Claude API's real streaming format, and the request bodies and headers the app sent are
 // checked. A small local server on port 5355 really streams with pauses, for the checks that depend
-// on timing (text arriving gradually, Stop, a dropped connection).
+// on timing (text arriving gradually, Stop, a dropped connection); ASSISTANT_SLOW_PORT moves it.
 //
 // Prints one PASS or FAIL line per check and exits non-zero on any failure or unexpected browser error.
 const { chromium } = require('playwright');
@@ -19,8 +19,10 @@ const path = require('path');
 const BASE = (process.argv[2] || 'http://127.0.0.1:5305').replace(/\/$/, '');
 const SHOTS = process.argv[3] || '';
 const RELAY = 'https://fake.supabase.test/functions/v1/assistant';
-const SLOW_PORT = 5355;
+const SLOW_PORT = Number(process.env.ASSISTANT_SLOW_PORT || 5355);
 const SLOW = `http://127.0.0.1:${SLOW_PORT}`;
+// The person's own sign-in token, as the fake Supabase hands it out (shaped like a real one).
+const SIGNED_IN = /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/;
 
 let passed = 0;
 let failed = 0;
@@ -241,6 +243,7 @@ async function scenario(name, fn) {
     await page.evaluate(() => {
       localStorage.removeItem('groundwork:test:ai-settings');
       localStorage.removeItem('groundwork:test:assistant-endpoint');
+      localStorage.removeItem('fake-supabase-offline');
     });
   };
   const chunks = [];
@@ -308,7 +311,7 @@ async function scenario(name, fn) {
     check('starter questions fit a project page', await panel(page).getByRole('button', { name: 'What needs attention on this project?' }).isVisible());
     await until(() => mock.healthCalls.length > 0);
     const h = mock.healthCalls[0];
-    check('the setup check goes to the relay with the sign-in token and the publishable key', h && h.method === 'GET' && h.headers.authorization === 'Bearer fake' && h.headers.apikey === 'fake-anon-key', JSON.stringify(h && h.headers));
+    check('the setup check goes to the relay with the sign-in token and the publishable key', h && h.method === 'GET' && SIGNED_IN.test(h.headers.authorization) && h.headers.apikey === 'fake-anon-key', JSON.stringify(h && h.headers));
     await shot(page, 'desktop-light-empty');
     await page.goto(`${BASE}/#/p/p_library/rfis`);
     await page.waitForTimeout(250);
@@ -337,7 +340,7 @@ async function scenario(name, fn) {
 
     // Request shape
     check('requests go to the relay address the SDK builds', /\/functions\/v1\/assistant\/v1\/messages(\?beta=true)?$/.test(r1.url), r1.url);
-    check('the request carries the sign-in token', r1.headers.authorization === 'Bearer fake', r1.headers.authorization);
+    check('the request carries the sign-in token', SIGNED_IN.test(r1.headers.authorization), r1.headers.authorization);
     check('the request carries the publishable key', r1.headers.apikey === 'fake-anon-key', r1.headers.apikey);
     check('no AI key is sent from the browser', !('x-api-key' in r1.headers));
     check('the model is the default, Opus 5.5', r1.body.model === 'claude-opus-5-5', r1.body.model);
@@ -818,9 +821,10 @@ async function scenario(name, fn) {
     check('half an answer that failed is taken off the screen', !(await panel(page).textContent()).includes('Half an answer'));
     await shot(page, 'desktop-light-error');
 
-    // offline: the connection itself fails (the SDK tries three times, then gives up)
+    // offline: the connection itself fails (the SDK tries three times, then gives up), and Supabase does not answer either
     await newChat(page);
     mock.requests.length = 0;
+    await page.evaluate(() => localStorage.setItem('fake-supabase-offline', '1'));
     mock.queue.push({ abort: true }, { abort: true }, { abort: true });
     await ask(page, 'Question with no connection');
     await until(() => mock.requests.length >= 3, 20000);
@@ -833,6 +837,14 @@ async function scenario(name, fn) {
     await until(async () => /offline/.test((await problems(page).last().textContent().catch(() => '')) || ''), 20000);
     check('being offline is named as such', /You are offline.*Check your connection and try again/.test(await problems(page).last().textContent()), await problems(page).last().textContent());
     await context.setOffline(false);
+    await page.evaluate(() => localStorage.removeItem('fake-supabase-offline'));
+
+    // The relay gives the browser nothing while Supabase answers: the function is missing or closed off, not the connection.
+    mock.requests.length = 0;
+    mock.queue.push({ abort: true }, { abort: true }, { abort: true });
+    await panel(page).getByRole('button', { name: 'Try again' }).click();
+    await until(async () => /not answering/.test((await problems(page).last().textContent().catch(() => '')) || ''), 20000);
+    check('a function that gives nothing back while Supabase answers is called a setup problem, not the connection', /^The assistant is not answering\. It may not be set up yet\. Press Check connection on the Team page to see what to do\./.test(await problems(page).last().textContent()), await problems(page).last().textContent());
 
     // Retry after an error, with one click
     mock.requests.length = 0;
@@ -962,7 +974,7 @@ async function scenario(name, fn) {
     await settled(page, 2, slow.requests);
     check('a model change on the Team page takes effect on the next question, with its fallback', slow.requests[1].body.model === 'claude-sonnet-5-5' && slow.requests[1].body.fallbacks === 'default' && /server-side-fallback-2026-07-01/.test(slow.requests[1].headers['anthropic-beta'] || ''));
     check('instructions and tools are byte-identical across conversations and models', slow.requests.every((r) => JSON.stringify(r.body.system) === firstSystem && JSON.stringify(r.body.tools) === firstTools) && firstSystem.length > 2000);
-    check('the real server saw the sign-in token and publishable key', h.headers.authorization === 'Bearer fake' && h.headers.apikey === 'fake-anon-key');
+    check('the real server saw the sign-in token and publishable key', SIGNED_IN.test(h.headers.authorization) && h.headers.apikey === 'fake-anon-key');
     await page.evaluate(() => {
       localStorage.removeItem('groundwork:test:ai-settings');
       localStorage.removeItem('groundwork:test:assistant-endpoint');

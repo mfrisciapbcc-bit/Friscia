@@ -11,7 +11,9 @@
 // so both ways a real host may do it are tested: "signal" (the request's abort
 // signal fires), "cancel" (the answer's stream is cancelled) or "both".
 // GET /__shim reports what the function handed to EdgeRuntime.waitUntil.
+// RELAY_SOURCE (optional) is the path of another copy of the function to run.
 import http from 'node:http';
+import { pathToFileURL } from 'node:url';
 
 const port = Number(process.env.PORT ?? 5354);
 const mode = process.env.SHIM_DISCONNECT ?? 'both';
@@ -112,4 +114,8 @@ globalThis.Deno = {
   },
 };
 
-await import(new URL('../../supabase/functions/assistant/index.ts', import.meta.url).href);
+// RELAY_SOURCE runs another copy of the function instead (a test stands in for an out-of-date copy this way).
+const source = process.env.RELAY_SOURCE
+  ? pathToFileURL(process.env.RELAY_SOURCE).href
+  : new URL('../../supabase/functions/assistant/index.ts', import.meta.url).href;
+await import(source);

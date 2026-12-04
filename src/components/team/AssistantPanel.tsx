@@ -265,12 +265,13 @@ function SetupSteps({ marked }: { marked: number[] }) {
             </span>
             <div className="min-w-0 flex-1 text-[14px] text-ink-2">
               <span className="sr-only">Step {i + 1}. </span>
-              {step}
+              {/* Before the words, so it stays beside them even when the step ends in a button. */}
               {here && (
-                <Badge tone="amber" className="ml-2 align-middle">
+                <Badge tone="amber" className="mr-2 align-middle">
                   Do this next
                 </Badge>
               )}
+              {step}
             </div>
           </li>
         );
