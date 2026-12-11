@@ -23,4 +23,4 @@ SPIKE_DIR=/path/to/work scripts/pipeline.sh IMG_4192
 | 5 | `tools/evalstitch.py` | Draws the top-down picture, writes metrics and a point cloud. |
 | 6 | `tools/walls_scan.py` | Drafts walls, doors and windows from the cloud. `tools/walls_space.py` is an alternative that carves free space. |
 
-`tools/link_report.py` shows how well neighbouring windows agree. `tools/chain_tf.py` is the simple baseline stitcher.
+`tools/levels.py` splits a stitched cloud by storey (by camera height) so each level can be drafted on its own. `tools/link_report.py` shows how well neighbouring windows agree. `tools/chain_tf.py` is the simple baseline stitcher.

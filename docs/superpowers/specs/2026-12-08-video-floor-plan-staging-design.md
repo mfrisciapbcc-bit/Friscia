@@ -173,6 +173,9 @@ Plan JSON is a wall graph:
   5. An automatic wall drafter then produced 22 walls with doors and windows from that plan.
   6. One join (hallway, into a closet, then into a bedroom) has no usable frames linking the two sides. The pipeline places it by best guess and reports it. The editor must let her move or turn a group of rooms as one block, and should show where such a join is.
   7. Run time on a 4-core CPU was about 90 minutes for a 73-second video. A GPU is needed in production, as planned.
+  8. The other two videos, both shot at night, did worse. The 148-second high-rise had 18 weak joins of 47 and came out as six groups of rooms whose placement relative to each other is a guess. The 154-second two-level home had 14 weak joins of 57; its upper level drafted cleanly, and its furnished lower level only partly. Individual rooms were clean in both.
+  9. Two-level homes work in principle: the camera's height separates the storeys, and each level is drafted on its own. The upper level's size is less certain (camera height above its floor came out at 0.78 of the lower level's).
+  10. So the editor's unit of correction is a block of rooms, not only a wall. Most weak joins are at doorways, where she turns straight to a closet or window.
 
 - 0b. Load a furnished six-room Pascal scene in the Pascal viewer on an older iPhone (Safari) and a mid-range Android phone. Record load time, frame rate and crashes. Try swapping one piece of furniture from a small custom panel.
 
