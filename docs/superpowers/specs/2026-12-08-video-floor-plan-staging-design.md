@@ -164,6 +164,16 @@ Plan JSON is a wall graph:
   2. If neither route passes, Phase 1 ships a **trace mode** instead of an automatic draft. She draws the walls over the top-down image and camera path, with the same tap-to-see-frame help. That costs her more time per home, perhaps 20–30 minutes, but the rest of the product is unchanged.
 
   *(Builder's call; she should confirm the longer time is acceptable if it comes to that.)*
+  **Findings so far (11 Dec 2026, one of three videos; code in `docs/superpowers/spikes/2026-12-video-floorplan/`).** Not yet scored against the pass mark: no taped walls have been received.
+
+  1. Sampling one frame a second is too sparse for her panning speed. Three frames a second works.
+  2. MapAnything is only confident near the first frame of a window. Windows of 16 frames, half-overlapping and anchored on the middle frame, agree with their neighbours to about 1% of viewing distance.
+  3. Her "feature shots" break the reconstruction: pointing the camera out of a window, and close-ups while opening a closet. Scale jumps by up to 2× there. Detecting those frames and bridging across them cut the weak joins in the 73-second video from 12 of 27 to 4 of 25.
+  4. A plain chain of windows still drifts. A global solve with floor, wall-direction and camera-height anchors, plus closures where the walk returns to a place, held scale within 0.91–1.00 and gave one right-angled plan with single walls.
+  5. An automatic wall drafter then produced 22 walls with doors and windows from that plan.
+  6. One join (hallway, into a closet, then into a bedroom) has no usable frames linking the two sides. The pipeline places it by best guess and reports it. The editor must let her move or turn a group of rooms as one block, and should show where such a join is.
+  7. Run time on a 4-core CPU was about 90 minutes for a 73-second video. A GPU is needed in production, as planned.
+
 - 0b. Load a furnished six-room Pascal scene in the Pascal viewer on an older iPhone (Safari) and a mid-range Android phone. Record load time, frame rate and crashes. Try swapping one piece of furniture from a small custom panel.
 
   **Gate:** if it is too heavy, switch to the custom three.js viewer.
