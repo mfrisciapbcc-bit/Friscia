@@ -1,0 +1,25 @@
+--- a/uniception/models/encoders/dinov2.py
++++ b/uniception/models/encoders/dinov2.py
+@@ -87,14 +87,20 @@
+ 
+         # Load the pretrained DINOv2 model from torch hub
+         print(f"Loading pretrained {DINO_MODELS[self.with_registers][self.version]} from torch hub")
+-        try:  # Requires internet access
++        import os as _os
++        _local = _os.environ.get("DINOV2_LOCAL_REPO")
++        if _local:
++            self.model = torch.hub.load(_local, DINO_MODELS[self.with_registers][self.version], source="local",
++                pretrained=torch_hub_pretrained if pretrained_checkpoint_path is None else False)
++        else:
++          try:  # Requires internet access
+             self.model = torch.hub.load(
+                 "facebookresearch/dinov2",
+                 DINO_MODELS[self.with_registers][self.version],
+                 force_reload=torch_hub_force_reload,
+                 pretrained=torch_hub_pretrained if pretrained_checkpoint_path is None else False,
+             )
+-        except:  # Load from cache
++          except:  # Load from cache
+             self.model = torch.hub.load(
+                 "facebookresearch/dinov2",
+                 DINO_MODELS[self.with_registers][self.version],
