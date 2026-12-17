@@ -1,0 +1,16 @@
+{
+  "name": "pbcc-pm-suite",
+  "version": "2.1.0-public",
+  "description": "Construction project-management skill suite for Job Order Contracting (JOC) work on City of Chicago and Cook County jobs: router plus specialist skills (JOC/eGordian estimating, eGordian automation, APM document control, scheduling, field/QA/safety, daily reports, finance, contracts/claims, procurement, stakeholder comms, PM cadence). Public copy: contact details, contract numbers, factors, job registry, staffing and career material removed.",
+  "author": {
+    "name": "<PM name>"
+  },
+  "keywords": [
+    "construction",
+    "JOC",
+    "eGordian",
+    "2FM",
+    "PBCC",
+    "project management"
+  ]
+}
