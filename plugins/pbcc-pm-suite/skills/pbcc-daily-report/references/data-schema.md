@@ -6,7 +6,7 @@ One `reports[]` entry per log date. Build with `DATA=./data.js PHOTOS=./photos O
 module.exports = {
   project: {
     short: 'EC-49', filePrefix: '<Job A>', name: 'CIP – Fire Engine Company 49 Building Upgrades',
-    address: '4401 S. Ashland Ave., Chicago, IL', workOrder: '<job order no.>  ·  PBCC Job 6150',
+    address: '4401 S. Ashland Ave., Chicago, IL', workOrder: '<job order no.>  ·  PBCC Job <job>',
     owner: 'City of Chicago 2FM — <2FM PM>, Project Manager', contract: '<JOC contract> · <PO number>',
     superintendent: '<superintendent>', pm: '<PM name>',
   },

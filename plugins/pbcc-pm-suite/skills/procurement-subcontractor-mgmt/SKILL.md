@@ -27,7 +27,7 @@ Financial (references, bonding letter) · safety (EMR, TRIR/DART, OSHA logs, wri
 2. Rank packages by dollars; put negotiation effort on the larger ones with a 5–10% target below the leveled low quote.
 3. Levers: a tighter scope exhibit (removes the sub's contingency), schedule certainty, 15-day prompt pay, bundling scopes or jobs, alternates/value engineering, quantity confirmation.
 4. Get the negotiated value in writing (revised proposal or confirming email) — the contract request stamps it on the latest proposal.
-5. Check compliance after every reduction: lowering a certified sub's price lowers MBE/WBE credit dollars. Re-run the 28/8/1 projection and reconcile Schedule D to the negotiated values (on 6156 the budget carried JF at $89,385 vs $83,835 on Schedule D).
+5. Check compliance after every reduction: lowering a certified sub's price lowers MBE/WBE credit dollars. Re-run the 28/8/1 projection and reconcile Schedule D to the negotiated values (on <job> the budget carried JF at $<amount> vs $83,835 on Schedule D).
 6. Hand Mike the values for the budget workbook — Negotiated Value (col J) and Buy $ (col L) on `Buyout budget`. Don't save the workbook without asking.
 Draft sub emails as Outlook drafts only; Mike sends. Never reveal one sub's price to another.
 

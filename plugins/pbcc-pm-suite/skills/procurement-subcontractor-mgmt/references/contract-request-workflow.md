@@ -12,7 +12,7 @@ Work on Mike's PC through Desktop Commander (`start_process` in PowerShell, plus
 
 PowerShell gotcha: `$` inside double-quoted strings gets expanded, and the output file names contain `$`. Put all logic in `.py` files and run them with `python file.py`. Never use inline `python -c`.
 
-Job folder: `<local path> Dropbox\<PM name>\2FM\<job folder>\` — exact folder names are in active-jobs (construction-pm-master); they are not all `<PBCC#>-<Job Name>` (e.g. `6150-<Job A> Upgrades`, `6155- <Job A> Equal Access`).
+Job folder: `<local path> Dropbox\<PM name>\2FM\<job folder>\` — exact folder names are in active-jobs (construction-pm-master); they are not all `<PBCC#>-<Job Name>` (e.g. `<job>-<Job A> Upgrades`, `<job>- <Job A> Equal Access`).
 
 ## Inputs: where the sub list and prices come from
 Mike can point at any of these three sources. Use what he names. If he says "from the budget" or gives no source, default to the budget workbook.
@@ -34,7 +34,7 @@ File: `06_Financial\06.1_Budget_and_Cost_Report\<Job> Bid & Budget Workbook_fina
 
 The template's own Project and Location values win. Flag it if the workbook disagrees with them.
 
-**Sheet `Buyout budget`, SUBCONTRACTOR & MATERIAL COST section.** Find the header row where col B = `PBCC#` and col E = `SUBCONTRACTOR` (row 34 on 6156). Read down to the `TOTAL:` row.
+**Sheet `Buyout budget`, SUBCONTRACTOR & MATERIAL COST section.** Find the header row where col B = `PBCC#` and col E = `SUBCONTRACTOR` (row 34 on <job>). Read down to the `TOTAL:` row.
 | Col | Header | Use |
 |---|---|---|
 | A | line # | order |
@@ -68,7 +68,7 @@ For example "<Sub> @ $400,000". His typed price overrides everything else.
 ### Reconcile
 When more than one source is available, compare them sub by sub and report every mismatch; don't guess.
 
-For 6156, the budget has JF at $89,385 while Schedule D has $83,835, and the MW Powell Schedule C has $456,000 where the budget and Schedule D have $456,900.
+For <job>, the budget has JF at $<amount> while Schedule D has $83,835, and the MW Powell Schedule C has $456,000 where the budget and Schedule D have $456,900.
 
 Price priority:
 1. Mike's typed price
@@ -89,9 +89,9 @@ Template: `03_Subcontractors\03.1_Subcontracts_and_Agreements\BLANK Contract Req
 | Text2 | Date | Today (m/d/yy) |
 | Text3 / 4 / 5 | Project / PBCC # / 2FM # | Keep the template values (check against the budget header) |
 | Text6 | Price | Negotiated value, `$#,###.00` |
-| Text7 | GC Contract Date | NTP / task order date (6156 = 9/16/26). Check the job registry; ask if unknown |
+| Text7 | GC Contract Date | NTP / task order date (<job> = 9/16/26). Check the job registry; ask if unknown |
 | Text8 | Bonds | `N/A` unless Mike says otherwise |
-| Text9 | Retention | Keep the template value (6156 = 10%) |
+| Text9 | Retention | Keep the template value (<job> = 10%) |
 | Text10 | Location | Keep |
 | Text11 | SOW | Budget ACTIVITY / Schedule D type of work, cleaned up |
 | Text12 | Plans & Specs | Keep |

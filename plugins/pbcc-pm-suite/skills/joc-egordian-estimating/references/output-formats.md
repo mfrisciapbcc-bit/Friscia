@@ -1,6 +1,6 @@
 # Output formats — JOC estimating deliverables
 
-All deliverables to Mike are Excel (tables), Word or PDF (narrative). Never Markdown files. Save to `/<PM name>/2FM/<job folder>/01_Estimating_and_Pricing/` (takeoffs → `01.3_Material_Takeoffs`). Name files `<PBCC#>-<Job>_<Doc>_R<n>_<YYYY-MM-DD>` (e.g. `6107-EC99_FS99_CTC_Takeoff_R2_2026-08-27.xlsx`).
+All deliverables to Mike are Excel (tables), Word or PDF (narrative). Never Markdown files. Save to `/<PM name>/2FM/<job folder>/01_Estimating_and_Pricing/` (takeoffs → `01.3_Material_Takeoffs`). Name files `<PBCC#>-<Job>_<Doc>_R<n>_<YYYY-MM-DD>` (e.g. `<job>-EC99_FS99_CTC_Takeoff_R2_2026-08-27.xlsx`).
 
 ## Part A — proposal table (2FM-facing)
 

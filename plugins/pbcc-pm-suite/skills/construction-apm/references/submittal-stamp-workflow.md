@@ -1,6 +1,6 @@
 # Submittal Stamp Workflow ("create submittals")
 
-Established on <Job A> (PBCC 6150); applies to every PBCC/2FM JOC job. When Mike says "create submittals": take the sub's raw submittal PDFs, fill his PBCC stamp, prepend it as the cover page (page 1) of each PDF, and build or update the submittal log.
+Established on <Job A> (PBCC <job>); applies to every PBCC/2FM JOC job. When Mike says "create submittals": take the sub's raw submittal PDFs, fill his PBCC stamp, prepend it as the cover page (page 1) of each PDF, and build or update the submittal log.
 
 ## Why a cover sheet, not a corner stamp
 The MJF stamp is a **full-page PBCC letterhead certification sheet** ("I hereby certify that I have checked this submittal for conformance…"), not a corner stamp. It goes in front as page 1. The sub's source pages stay untouched — never draw on or reflow them.
@@ -15,7 +15,7 @@ The MJF stamp is a **full-page PBCC letterhead certification sheet** ("I hereby 
 |---|---|
 | Date Submitted | Date Mike forwards it (default today) |
 | Project | Project name from the active-jobs registry |
-| PBCC # | PBCC job number (e.g., 6150) |
+| PBCC # | PBCC job number (e.g., <job>) |
 | 2FM # | Job Order number (e.g., <job order no.>) |
 | Subcontractor | Official sub name (use the name on the subcontract, not the field nickname) |
 | Submittal Package | Package type (e.g., Product Data, Shop Drawings, Samples) |

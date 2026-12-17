@@ -13,7 +13,7 @@ One report per log date. Deliverables: `<Prefix>_Daily_Construction_Report_MM.DD
 - Skip anything already issued: a `<Prefix>_Daily_Construction_Report_<date>` file already exists in `05.2_Daily_Field_Reports/` (any month subfolder).
 
 ## 2. Load project context (don't ask what's on file)
-- Job facts from construction-pm-master `references/active-jobs.md` (not included in this public copy) + memory `/areas/<job>.md` (name, address, JO #, PBCC #, contract, owner rep, super, subs). <Job A> header: "CIP – Fire Engine Company 49 Building Upgrades · 4401 S. Ashland Ave., Chicago, IL · <job order no.> · PBCC Job 6150 · City of Chicago 2FM — <2FM PM>, Project Manager · AIS 2023 GC the zone SW · <PO number>".
+- Job facts from construction-pm-master `references/active-jobs.md` (not included in this public copy) + memory `/areas/<job>.md` (name, address, JO #, PBCC #, contract, owner rep, super, subs). <Job A> header: "CIP – Fire Engine Company 49 Building Upgrades · 4401 S. Ashland Ave., Chicago, IL · <job order no.> · PBCC Job <job> · City of Chicago 2FM — <2FM PM>, Project Manager · AIS 2023 GC the zone SW · <PO number>".
 - **Report number:** next after the highest number in issued reports (read the newest `…_Daily_Construction_Report_*.pdf` header via `pdftotext`, or the job's `<Prefix>_Daily_Report_Log.xlsx` if present). Sequential across issued dailies; non-work days don't burn a number.
 - Skim the latest look-ahead and OAC minutes in the job folder for gates, open conflicts and forecast dates (drives the flags).
 

@@ -28,7 +28,7 @@ Never recommend a model when photos + Bluebeam overlays would answer the questio
 Job folder tree (Dropbox `/<PM name>/2FM/<job folder>/`):
 `00_Project_Admin` · `01_Estimating_and_Pricing` (`01.2_Subcontractor_Quotes`, `01.3_Material_Takeoffs`) · `02_Design_and_Engineering` (`02.1_Drawings`, `02.3_Submittals_and_Shop_Drawings/Rejected_Resubmit`) · `03_Subcontractors` (`03.1` contracts) · `04_Scheduling` · `05_Field_and_Safety` (`05.1_Site_Safety_Plan_and_JSAs`, `05.2_Daily_Field_Reports`, `05.3_Field_Photos`, `05.5_Material_Delivery_Tickets`, `05.6_Testing_and_Inspections_ITP`, `05.7_Quality_Control_Logs`) · `06_Financial` · `07_Owner_Correspondence` · `08_Closeout` · `09_Photo's`.
 
-- Naming: `<Job>_<Document>_<date>` with revision tags where relevant (e.g. `6107-EC99_FS99_CTC_Takeoff_R2_2026-08-27.xlsx`, `<Job D>_Switchgear Review_Open Items_7.17.2026`).
+- Naming: `<Job>_<Document>_<date>` with revision tags where relevant (e.g. `<job>-EC99_FS99_CTC_Takeoff_R2_2026-08-27.xlsx`, `<Job D>_Switchgear Review_Open Items_7.17.2026`).
 - Reference docs (CTC catalog, TGG specs): `/<PM name>/2FM/2FM JOC Reference Documents/`.
 - Dropbox only — never OneDrive or SharePoint.
 - Trackers: Notion "PBCC Project Hub" (Projects, Action Items, RFIs, Submittals, Change Orders, Meetings, Sub Scopes). "Tasks" = Action Items DB. Excel logs in the job folder stay the formal transmittal copies.

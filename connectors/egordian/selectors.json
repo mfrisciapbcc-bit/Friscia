@@ -1,0 +1,14 @@
+{
+  "_comment": "Live-calibrated 10/6/26. Most selectors are now in egordian_impl.py; these are header regexes + timeouts.",
+  "base_url": "https://apps.egordian.com/",
+  "header_regex": {
+    "job_order": "Job Order\\s*#\\s*:?\\s*([A-Z0-9][A-Z0-9-]+)",
+    "estimate_name": "Estimate Name\\s*:\\s*([^\\n\\t]+)",
+    "grand_total": "Grand Total\\s*:?\\s*\\$?\\s*([\\d,]+\\.\\d{2})"
+  },
+  "timeouts_ms": {
+    "card": 8000,
+    "save": 10000,
+    "settle": 1200
+  }
+}
