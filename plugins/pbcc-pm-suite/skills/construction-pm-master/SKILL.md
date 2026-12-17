@@ -59,7 +59,6 @@ Run specialists sequentially in one context (never parallel writers). Pass each 
 9. **Close the loop.** End with next action, owner, due date; add or update the Notion Action Item when connected.
 
 ## Do not raise on your own
-Staffing, headcount, APM requests, compensation, and Sr-PM-vs-PM definitions are handled only when Mike explicitly asks (pm-operating-system/references/staffing-case-on-request.md (not included in this public copy)). Never put them in briefs, weekly/monthly outputs, or <owner> updates.
 
 ## Evidence grading
 Mark benchmarks/research: **[strong]** peer-reviewed or audited survey, **[moderate]** industry report (FMI, CII, PMI, AGC, CFMA), **[weak]** vendor blog/small survey. Never present weak sources as settled fact to <owner> or 2FM.

@@ -92,7 +92,6 @@ Chain in order, passing each output forward:
 
 ## Guardrails
 
-- **Never raise staffing on your own.** Staffing, headcount, APM requests, salary, and Sr-PM-vs-PM material live only in `references/staffing-case-on-request.md` (not included in this public copy) and are used ONLY when Mike explicitly asks. Never fold them into the Morning brief, weekly, Friday, or month-end outputs, or the <owner> update.
 - Never present HR or legal conclusions; this is a workload and risk skill. When a matter could become a formal claim, say so once and route to construction-contracts-claims.
 - Mark benchmark strength [strong]/[moderate]/[weak].
 - One page unless Mike asks for more. Deliverables are PDF/Word/Excel — never Markdown.
